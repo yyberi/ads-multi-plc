@@ -20,9 +20,12 @@ from .const import (
     CONF_PLC_NAME,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
+    CONF_ROUTE_PASSWORD_SECRET,
     CONF_ROUTE_USERNAME,
     CONF_SENDER_AMS,
     CONF_VARIABLES,
+    CONFIG_ENTRY_MINOR_VERSION,
+    CONFIG_ENTRY_VERSION,
     DEFAULT_PORT,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
@@ -59,6 +62,27 @@ async def async_setup(
     return True
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Siirrä käytössä olevat route-tunnukset config entryn dataan."""
+    if entry.version != CONFIG_ENTRY_VERSION:
+        return False
+    if entry.minor_version >= CONFIG_ENTRY_MINOR_VERSION:
+        return True
+
+    data = dict(entry.data)
+    options = dict(entry.options)
+    for key in (CONF_ROUTE_USERNAME, CONF_ROUTE_PASSWORD):
+        if key in options:
+            data[key] = options.pop(key)
+    data.pop(CONF_ROUTE_PASSWORD_SECRET, None)
+    options.pop(CONF_ROUTE_PASSWORD_SECRET, None)
+
+    hass.config_entries.async_update_entry(
+        entry, data=data, options=options, minor_version=CONFIG_ENTRY_MINOR_VERSION
+    )
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Alusta yksi PLC-yhteys config entrystä."""
     hass.data.setdefault(DOMAIN, {})
@@ -82,8 +106,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_ENABLE_ROUTE: effective_option(entry, CONF_ENABLE_ROUTE, default=False),
         CONF_SENDER_AMS: sender_ams,
         CONF_ROUTE_NAME: effective_option(entry, CONF_ROUTE_NAME, ""),
-        CONF_ROUTE_USERNAME: effective_option(entry, CONF_ROUTE_USERNAME, ""),
-        CONF_ROUTE_PASSWORD: effective_option(entry, CONF_ROUTE_PASSWORD, ""),
+        CONF_ROUTE_USERNAME: entry.data.get(CONF_ROUTE_USERNAME, ""),
+        CONF_ROUTE_PASSWORD: entry.data.get(CONF_ROUTE_PASSWORD, ""),
     }
 
     try:

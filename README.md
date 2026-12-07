@@ -196,16 +196,17 @@ Optional service fields:
 
 ### Route passwords and secrets
 
-Route passwords are **not** stored in `ads_multi_settings.yaml`.
-Instead, per-PLC passwords are stored in `/config/secrets.yaml` using PLC-specific keys like:
+Home Assistant stores the route password in the PLC's config entry. Leave the
+password field blank when editing the route to keep the current password.
+Select **Poista tallennettu salasana** to clear it.
 
-- `ads_multi_route_password_<ams_net_id_normalized>`
+The YAML export contains the PLC and route settings without the password. When
+restoring it on a fresh instance, enter the password in the route settings if
+automatic route creation requires one. Use an encrypted Home Assistant backup
+to transfer the full configuration with its saved credentials.
 
-The exported YAML stores only the secret key reference (`route_password_secret`) per PLC.
-For full migration to another HA instance, copy both:
-
-- `/config/ads_multi_settings.yaml`
-- corresponding keys from `/config/secrets.yaml`
+To restore an older YAML export that contains `route_password_secret`, keep
+the corresponding key in `/config/secrets.yaml` available during import.
 
 ### Example files
 
@@ -243,13 +244,6 @@ entries:
     route_name: HA-PLC1
     route_username: plcadmin
     sender_ams: "192.168.1.10.1.1"
-    route_password_secret: ads_multi_route_password_192_168_1_100_1_1
-```
-
-`/config/secrets.yaml`
-
-```yaml
-ads_multi_route_password_192_168_1_100_1_1: "your_plc_password_here"
 ```
 
 Note: keep light profile `id` stable. You can change `name`, but if you change `id`, Home Assistant treats it as a new light entity.

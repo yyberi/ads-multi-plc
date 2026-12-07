@@ -68,12 +68,13 @@
       },
       "manage_route": {
         "title": "Muokkaa route-konfiguraatiota",
-        "description": "Nykyiset asetukset: {current_settings}",
+        "description": "Jätä salasanakenttä tyhjäksi, jos haluat säilyttää nykyisen salasanan.",
         "data": {
           "enable_route_config": "Lisää reitti automaattisesti",
           "route_name": "Reitin nimi",
           "route_username": "PLC:n käyttäjänimi",
-          "route_password": "PLC:n salasana"
+          "route_password": "Uusi PLC:n salasana",
+          "clear_route_password": "Poista tallennettu salasana"
         }
       },
       "export_settings": {
@@ -136,9 +137,13 @@
         }
       }
     },
+    "abort": {
+      "route_settings_saved": "Reittiasetukset tallennettiin."
+    },
     "error": {
       "variable_exists": "Samanniminen muuttuja on jo olemassa.",
       "password_without_username": "Salasana vaatii käyttäjänimen.",
+      "replace_or_clear_password": "Anna uusi salasana tai valitse tallennetun salasanan poistaminen.",
       "light_exists": "Samanniminen valo on jo olemassa.",
       "invalid_range": "Maksimiarvon pitää olla suurempi kuin minimiarvo.",
       "light_name_required": "Valon nimi on pakollinen.",

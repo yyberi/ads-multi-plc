@@ -33,3 +33,6 @@ jobs:
 
       - name: Format
         run: python3 -m ruff format custom_components/ads_multi --check
+
+      - name: Test
+        run: python3 -m unittest discover -s tests -v

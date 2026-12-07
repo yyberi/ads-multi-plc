@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 import yaml
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
 
+from .ads_connection import (
+    ADS_TYPES,
+    INTEGER_BOUNDS,
+    NUMERIC_BOUNDS,
+    validate_numeric_range,
+)
 from .const import (
     CONF_AMS_NET_ID,
     CONF_DEVICE_PROFILES,
@@ -18,6 +29,8 @@ from .const import (
     CONF_IP_ADDRESS,
     CONF_IP_PORT,
     CONF_PLC_NAME,
+    CONF_PROFILE_TYPE,
+    CONF_ROUTE_HOST,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
     CONF_ROUTE_PASSWORD_SECRET,
@@ -26,6 +39,14 @@ from .const import (
     CONF_VARIABLES,
     DEFAULT_SETTINGS_FILE,
     DOMAIN,
+    LIGHT_KEY_BRIGHTNESS,
+    LIGHT_KEY_COLOR_TEMP,
+    LIGHT_KEY_ON_OFF,
+    PROFILE_KEY_MAX,
+    PROFILE_KEY_MIN,
+    PROFILE_KEY_NAME,
+    PROFILE_KEY_TYPE,
+    PROFILE_TYPE_LIGHT,
     SERVICE_EXPORT_SETTINGS,
     SERVICE_FIELD_FILE_PATH,
     SERVICE_FIELD_OVERWRITE_EXISTING,
@@ -34,9 +55,12 @@ from .const import (
 from .entity_profiles import ensure_profile_ids
 from .helpers import (
     AUTO_EXPORT_GUARD_KEY,
+    RELOADING_FROM_SETTINGS,
     SERVICES_REGISTERED_KEY,
+    SETTINGS_LOCK_KEY,
     domain_state,
     effective_option,
+    is_ams_net_id,
     normalize_variables,
 )
 
@@ -52,15 +76,65 @@ SETTINGS_YAML_VERSION_KEY = "version"
 SETTINGS_YAML_EXPORTED_AT_KEY = "exported_at"
 SETTINGS_YAML_PASSWORD_SECRET_KEY = CONF_ROUTE_PASSWORD_SECRET
 
+_PROTECTED_YAML_FILES = {
+    "automations.yaml",
+    "configuration.yaml",
+    "customize.yaml",
+    "scenes.yaml",
+    "scripts.yaml",
+    "secrets.yaml",
+}
+_NONEMPTY_TEXT = vol.All(str, vol.Strip, vol.Length(min=1))
+_VARIABLE_SCHEMA = vol.Schema(
+    {
+        vol.Required("name"): _NONEMPTY_TEXT,
+        vol.Required("type"): vol.All(str, vol.Upper, vol.In(ADS_TYPES)),
+        vol.Optional("writable"): cv.boolean,
+        vol.Optional("async_read"): cv.boolean,
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+_PLC_PAYLOAD_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_PLC_NAME): _NONEMPTY_TEXT,
+        vol.Required(CONF_AMS_NET_ID): _NONEMPTY_TEXT,
+        vol.Required(CONF_IP_ADDRESS): _NONEMPTY_TEXT,
+        vol.Optional(CONF_IP_PORT, default=851): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=65535)
+        ),
+        vol.Optional(CONF_VARIABLES, default=list): [_VARIABLE_SCHEMA],
+        vol.Optional(CONF_DEVICE_PROFILES, default=list): [dict],
+        vol.Optional(CONF_ENABLE_ROUTE, default=False): cv.boolean,
+        vol.Optional(CONF_ROUTE_HOST): vol.All(str, vol.Strip),
+        vol.Optional(CONF_ROUTE_NAME, default=""): str,
+        vol.Optional(CONF_ROUTE_USERNAME, default=""): str,
+        vol.Optional(CONF_SENDER_AMS, default=""): vol.All(str, vol.Strip),
+        vol.Optional(SETTINGS_YAML_PASSWORD_SECRET_KEY): vol.All(str, vol.Strip),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+
 
 def _settings_file_path(hass: HomeAssistant, path_override: str | None = None) -> Path:
-    """Palauta asetustiedoston polku."""
-    if path_override:
-        override_path = Path(path_override)
-        if not override_path.is_absolute():
-            return Path(hass.config.path(path_override))
-        return override_path
-    return Path(hass.config.path(DEFAULT_SETTINGS_FILE))
+    """Resolve a settings path and require a permitted YAML location."""
+    try:
+        config_dir = Path(hass.config.config_dir).resolve()
+        path = (config_dir / (path_override or DEFAULT_SETTINGS_FILE)).resolve()
+        allowed = path.is_relative_to(config_dir) or hass.config.is_allowed_path(
+            str(path)
+        )
+    except (OSError, RuntimeError) as err:
+        msg = "ADS Multi settings path could not be resolved"
+        raise HomeAssistantError(msg) from err
+    if (
+        not allowed
+        or path.suffix.lower() not in {".yaml", ".yml"}
+        or path.name.lower() in _PROTECTED_YAML_FILES
+        or ".storage" in path.parts
+    ):
+        msg = f"ADS Multi settings path is not permitted: '{path}'"
+        raise HomeAssistantError(msg)
+    return path
 
 
 def _secrets_file_path(hass: HomeAssistant) -> Path:
@@ -70,10 +144,16 @@ def _secrets_file_path(hass: HomeAssistant) -> Path:
 
 def _safe_read_yaml(path: Path) -> dict[str, Any]:
     """Lue YAML-tiedosto sanakirjaksi."""
-    if not path.exists():
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            content = yaml.safe_load(handle)
+    except FileNotFoundError:
         return {}
-    with path.open("r", encoding="utf-8") as handle:
-        content = yaml.safe_load(handle) or {}
+    except (OSError, UnicodeError, yaml.YAMLError) as err:
+        msg = f"Could not read ADS Multi YAML file '{path}'"
+        raise HomeAssistantError(msg) from err
+    if content is None:
+        return {}
     if not isinstance(content, dict):
         msg = f"YAML-tiedoston '{path}' juuressa pitää olla map-rakenne."
         raise HomeAssistantError(msg)
@@ -82,11 +162,40 @@ def _safe_read_yaml(path: Path) -> dict[str, Any]:
 
 def _safe_write_yaml(path: Path, payload: dict[str, Any]) -> None:
     """Kirjoita YAML atomisesti."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(f"{path.suffix}.tmp")
-    with temp_path.open("w", encoding="utf-8") as handle:
-        yaml.safe_dump(payload, handle, sort_keys=False, allow_unicode=True)
-    temp_path.replace(path)
+    if path.exists():
+        existing = _safe_read_yaml(path)
+        if not _is_settings_document(existing):
+            msg = f"Cannot overwrite '{path}': it is not an ADS Multi settings export"
+            raise HomeAssistantError(msg)
+
+    temp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            yaml.safe_dump(payload, handle, sort_keys=False, allow_unicode=True)
+        temp_path.replace(path)
+    except (OSError, yaml.YAMLError) as err:
+        msg = f"Could not write ADS Multi settings to '{path}'"
+        raise HomeAssistantError(msg) from err
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+
+def _is_settings_document(document: dict[str, Any]) -> bool:
+    entries = document.get(SETTINGS_YAML_ENTRIES_KEY)
+    if not isinstance(entries, list):
+        return False
+    version = document.get(SETTINGS_YAML_VERSION_KEY)
+    if version is not None and version != SETTINGS_SCHEMA_VERSION:
+        return False
+    return (version is not None or bool(entries)) and all(
+        isinstance(entry, dict) and CONF_AMS_NET_ID in entry for entry in entries
+    )
 
 
 def _entry_to_export_payload(entry: ConfigEntry) -> dict[str, Any]:
@@ -106,6 +215,7 @@ def _entry_to_export_payload(entry: ConfigEntry) -> dict[str, Any]:
             effective_option(entry, CONF_ENABLE_ROUTE, default=False)
         ),
         CONF_ROUTE_NAME: effective_option(entry, CONF_ROUTE_NAME, ""),
+        CONF_ROUTE_HOST: effective_option(entry, CONF_ROUTE_HOST, ""),
         CONF_ROUTE_USERNAME: effective_option(entry, CONF_ROUTE_USERNAME, ""),
         CONF_SENDER_AMS: effective_option(entry, CONF_SENDER_AMS, ""),
     }
@@ -117,60 +227,123 @@ def _build_entry_data_from_payload(
 ) -> dict[str, Any]:
     """Rakenna config entryn data importoitavasta payloadista."""
     return {
+        **_build_entry_options_from_payload(payload),
         CONF_PLC_NAME: payload[CONF_PLC_NAME],
         CONF_AMS_NET_ID: payload[CONF_AMS_NET_ID],
         CONF_IP_ADDRESS: payload[CONF_IP_ADDRESS],
-        CONF_IP_PORT: int(payload.get(CONF_IP_PORT, 851)),
-        CONF_VARIABLES: normalize_variables(payload.get(CONF_VARIABLES, [])),
-        CONF_DEVICE_PROFILES: ensure_profile_ids(payload.get(CONF_DEVICE_PROFILES, [])),
-        CONF_ENABLE_ROUTE: bool(payload.get(CONF_ENABLE_ROUTE, False)),
-        CONF_ROUTE_NAME: str(payload.get(CONF_ROUTE_NAME, "")),
-        CONF_ROUTE_USERNAME: str(payload.get(CONF_ROUTE_USERNAME, "")),
+        CONF_IP_PORT: payload[CONF_IP_PORT],
+        CONF_ROUTE_USERNAME: payload[CONF_ROUTE_USERNAME],
         CONF_ROUTE_PASSWORD: route_password,
-        CONF_SENDER_AMS: str(payload.get(CONF_SENDER_AMS, "")),
     }
 
 
 def _build_entry_options_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Rakenna config entryn options importoitavasta payloadista."""
     return {
-        CONF_VARIABLES: normalize_variables(payload.get(CONF_VARIABLES, [])),
-        CONF_DEVICE_PROFILES: ensure_profile_ids(payload.get(CONF_DEVICE_PROFILES, [])),
-        CONF_ENABLE_ROUTE: bool(payload.get(CONF_ENABLE_ROUTE, False)),
-        CONF_ROUTE_NAME: str(payload.get(CONF_ROUTE_NAME, "")),
-        CONF_SENDER_AMS: str(payload.get(CONF_SENDER_AMS, "")),
+        key: payload[key]
+        for key in (
+            CONF_VARIABLES,
+            CONF_DEVICE_PROFILES,
+            CONF_ENABLE_ROUTE,
+            CONF_ROUTE_NAME,
+            CONF_ROUTE_HOST,
+            CONF_SENDER_AMS,
+        )
     }
 
 
+def _validate_variable_limits(variable: dict[str, Any]) -> None:
+    var_type = variable["type"]
+    if var_type not in NUMERIC_BOUNDS or not variable.get("writable"):
+        return
+    low, high = NUMERIC_BOUNDS[var_type]
+    defaults = (low, high) if var_type in INTEGER_BOUNDS else (-1e6, 1e6)
+    minimum = float(variable.get("min", defaults[0]))
+    maximum = float(variable.get("max", defaults[1]))
+    if not low <= minimum <= maximum <= high:
+        msg = f"{variable['name']}: configured limits are outside the {var_type} range"
+        raise ValueError(msg)
+    for key in ("min", "max", "step"):
+        if key in variable:
+            variable[key] = float(variable[key])
+    if "step" in variable and (not isfinite(variable["step"]) or variable["step"] <= 0):
+        msg = f"{variable['name']}: number step must be positive and finite"
+        raise ValueError(msg)
+
+
+def _validate_light_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    light = vol.Schema(
+        {
+            vol.Required(CONF_PROFILE_TYPE): vol.All(
+                str, vol.Lower, PROFILE_TYPE_LIGHT
+            ),
+            vol.Required(PROFILE_KEY_NAME): _NONEMPTY_TEXT,
+            vol.Required(LIGHT_KEY_ON_OFF): vol.Schema(
+                {
+                    vol.Required(PROFILE_KEY_NAME): _NONEMPTY_TEXT,
+                    vol.Optional(PROFILE_KEY_TYPE, default="BOOL"): vol.All(
+                        str, vol.Upper, "BOOL"
+                    ),
+                },
+                extra=vol.ALLOW_EXTRA,
+            ),
+            vol.Optional(LIGHT_KEY_BRIGHTNESS): dict,
+            vol.Optional(LIGHT_KEY_COLOR_TEMP): dict,
+        },
+        extra=vol.ALLOW_EXTRA,
+    )(profile)
+
+    for key, default_min, default_max in (
+        (LIGHT_KEY_BRIGHTNESS, 0, 100),
+        (LIGHT_KEY_COLOR_TEMP, 2700, 6500),
+    ):
+        if key in light:
+            point = vol.Schema(
+                {
+                    vol.Required(PROFILE_KEY_NAME): _NONEMPTY_TEXT,
+                    vol.Optional(PROFILE_KEY_TYPE, default="INT"): vol.All(
+                        str, vol.Upper, vol.In(NUMERIC_BOUNDS)
+                    ),
+                    vol.Optional(PROFILE_KEY_MIN, default=default_min): vol.Coerce(
+                        float
+                    ),
+                    vol.Optional(PROFILE_KEY_MAX, default=default_max): vol.Coerce(
+                        float
+                    ),
+                },
+                extra=vol.ALLOW_EXTRA,
+            )(light[key])
+            validate_numeric_range(
+                point[PROFILE_KEY_TYPE], point[PROFILE_KEY_MIN], point[PROFILE_KEY_MAX]
+            )
+            light[key] = point
+    return light
+
+
 def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
-    """Validoi import-rivin minimiavaimet."""
-    if not isinstance(raw_entry, dict):
-        msg = "Import-entry pitää olla YAML map-rakenne."
-        raise HomeAssistantError(msg)
-
-    required = [CONF_PLC_NAME, CONF_AMS_NET_ID, CONF_IP_ADDRESS]
-    missing = [key for key in required if not str(raw_entry.get(key, "")).strip()]
-    if missing:
-        msg = f"Import-entryltä puuttuu pakollisia kenttiä: {', '.join(missing)}"
-        raise HomeAssistantError(msg)
-
-    payload = dict(raw_entry)
-    payload[CONF_PLC_NAME] = str(payload[CONF_PLC_NAME]).strip()
-    payload[CONF_AMS_NET_ID] = str(payload[CONF_AMS_NET_ID]).strip()
-    payload[CONF_IP_ADDRESS] = str(payload[CONF_IP_ADDRESS]).strip()
-    payload[CONF_IP_PORT] = int(payload.get(CONF_IP_PORT, 851))
-    payload[CONF_VARIABLES] = normalize_variables(payload.get(CONF_VARIABLES, []))
-    payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(
-        payload.get(CONF_DEVICE_PROFILES, [])
-    )
-    payload[CONF_ENABLE_ROUTE] = bool(payload.get(CONF_ENABLE_ROUTE, False))
-    payload[CONF_ROUTE_NAME] = str(payload.get(CONF_ROUTE_NAME, ""))
-    payload[CONF_ROUTE_USERNAME] = str(payload.get(CONF_ROUTE_USERNAME, ""))
-    payload[CONF_SENDER_AMS] = str(payload.get(CONF_SENDER_AMS, ""))
-    if SETTINGS_YAML_PASSWORD_SECRET_KEY in payload:
-        payload[SETTINGS_YAML_PASSWORD_SECRET_KEY] = str(
-            payload.get(SETTINGS_YAML_PASSWORD_SECRET_KEY, "")
-        ).strip()
+    """Validate all PLC, variable, and profile fields used during setup."""
+    payload = _PLC_PAYLOAD_SCHEMA(raw_entry)
+    if not is_ams_net_id(payload[CONF_AMS_NET_ID]) or (
+        payload[CONF_SENDER_AMS] and not is_ams_net_id(payload[CONF_SENDER_AMS])
+    ):
+        msg = "The PLC or sender AMS Net ID is invalid"
+        raise ValueError(msg)
+    variables = payload[CONF_VARIABLES]
+    if len({variable["name"] for variable in variables}) != len(variables):
+        msg = "PLC variable names must be unique"
+        raise ValueError(msg)
+    for variable in variables:
+        _validate_variable_limits(variable)
+    payload[CONF_VARIABLES] = normalize_variables(variables)
+    profiles = [
+        _validate_light_profile(profile) for profile in payload[CONF_DEVICE_PROFILES]
+    ]
+    if len({profile[PROFILE_KEY_NAME].lower() for profile in profiles}) != len(
+        profiles
+    ):
+        msg = "Light profile names must be unique"
+        raise ValueError(msg)
+    payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(profiles)
     return payload
 
 
@@ -179,9 +352,17 @@ async def async_export_settings_to_yaml(
     path_override: str | None = None,
 ) -> Path:
     """Vie integraation asetukset YAML-tiedostoon."""
-    entries = hass.config_entries.async_entries(DOMAIN)
-    settings_path = _settings_file_path(hass, path_override)
+    async with domain_state(hass)[SETTINGS_LOCK_KEY]:
+        return await _async_export_settings(hass, path_override)
 
+
+async def _async_export_settings(
+    hass: HomeAssistant, path_override: str | None = None
+) -> Path:
+    settings_path = await hass.async_add_executor_job(
+        _settings_file_path, hass, path_override
+    )
+    entries = hass.config_entries.async_entries(DOMAIN)
     document = {
         SETTINGS_YAML_VERSION_KEY: SETTINGS_SCHEMA_VERSION,
         SETTINGS_YAML_EXPORTED_AT_KEY: datetime.now(UTC).isoformat(),
@@ -194,27 +375,54 @@ async def async_export_settings_to_yaml(
     return settings_path
 
 
-# Keep the import guard and sequential update/create flow together.
-async def async_import_settings_from_yaml(  # noqa: PLR0912
+async def async_import_settings_from_yaml(
     hass: HomeAssistant,
     path_override: str | None = None,
     *,
     overwrite_existing: bool = True,
 ) -> tuple[int, int]:
     """Palauta integraation asetukset YAML-tiedostosta."""
-    settings_path = _settings_file_path(hass, path_override)
+    async with domain_state(hass)[SETTINGS_LOCK_KEY]:
+        result = await _async_import_settings(
+            hass, path_override, overwrite_existing=overwrite_existing
+        )
+        try:
+            await _async_export_settings(hass)
+        except HomeAssistantError as err:
+            _LOGGER.warning("Asetusten automaattinen YAML-vienti epäonnistui: %s", err)
+        return result
+
+
+async def _async_import_settings(
+    hass: HomeAssistant,
+    path_override: str | None,
+    *,
+    overwrite_existing: bool,
+) -> tuple[int, int]:
+    settings_path = await hass.async_add_executor_job(
+        _settings_file_path, hass, path_override
+    )
     secrets_path = _secrets_file_path(hass)
 
     document = await hass.async_add_executor_job(_safe_read_yaml, settings_path)
-    raw_entries = document.get(SETTINGS_YAML_ENTRIES_KEY, [])
-    if not isinstance(raw_entries, list):
-        msg = (
-            f"Kentän '{SETTINGS_YAML_ENTRIES_KEY}' pitää olla lista "
-            f"tiedostossa '{settings_path}'."
-        )
+    if not _is_settings_document(document):
+        msg = f"'{settings_path}' is not an ADS Multi settings export"
         raise HomeAssistantError(msg)
 
-    payloads = [_validate_import_payload(raw_entry) for raw_entry in raw_entries]
+    payloads = []
+    seen_ams = set()
+    for index, raw_entry in enumerate(document[SETTINGS_YAML_ENTRIES_KEY], start=1):
+        try:
+            payload = _validate_import_payload(raw_entry)
+        except (ValueError, TypeError, OverflowError, vol.Invalid) as err:
+            msg = f"Invalid PLC entry {index} in '{settings_path}': {err}"
+            raise HomeAssistantError(msg) from err
+        ams = payload[CONF_AMS_NET_ID]
+        if ams in seen_ams:
+            msg = f"Duplicate PLC AMS Net ID '{ams}' in '{settings_path}'"
+            raise HomeAssistantError(msg)
+        seen_ams.add(ams)
+        payloads.append(payload)
     secrets_payload = (
         await hass.async_add_executor_job(_safe_read_yaml, secrets_path)
         if any(payload.get(SETTINGS_YAML_PASSWORD_SECRET_KEY) for payload in payloads)
@@ -227,8 +435,24 @@ async def async_import_settings_from_yaml(  # noqa: PLR0912
         if ams:
             existing_by_ams[ams] = entry
 
-    updated = 0
-    created = 0
+    return await _async_apply_settings(
+        hass,
+        payloads,
+        existing_by_ams,
+        secrets_payload,
+        overwrite_existing=overwrite_existing,
+    )
+
+
+async def _async_apply_settings(
+    hass: HomeAssistant,
+    payloads: list[dict[str, Any]],
+    existing_by_ams: dict[str, ConfigEntry],
+    secrets_payload: dict[str, Any],
+    *,
+    overwrite_existing: bool,
+) -> tuple[int, int]:
+    updated = created = 0
     state = domain_state(hass)
     state[AUTO_EXPORT_GUARD_KEY] = True
     try:
@@ -245,9 +469,8 @@ async def async_import_settings_from_yaml(  # noqa: PLR0912
                 route_password = str(secrets_payload.get(secret_key, "") or "")
                 if not route_password:
                     _LOGGER.warning(
-                        "Secret-avain '%s' puuttuu tiedostosta %s (PLC %s).",
+                        "Secret-avain '%s' puuttuu tiedostosta secrets.yaml (PLC %s).",
                         secret_key,
-                        secrets_path,
                         ams,
                     )
             if not route_password and existing_entry:
@@ -256,14 +479,23 @@ async def async_import_settings_from_yaml(  # noqa: PLR0912
                 )
 
             if existing_entry:
+                payload.setdefault(
+                    CONF_ROUTE_HOST,
+                    effective_option(existing_entry, CONF_ROUTE_HOST, ""),
+                )
                 new_data = _build_entry_data_from_payload(payload, route_password)
                 new_options = _build_entry_options_from_payload(payload)
-                hass.config_entries.async_update_entry(
-                    existing_entry,
-                    title=payload[CONF_PLC_NAME],
-                    data=new_data,
-                    options=new_options,
-                )
+                # The update listener inherits this context and skips its own reload.
+                token = RELOADING_FROM_SETTINGS.set(existing_entry.entry_id)
+                try:
+                    hass.config_entries.async_update_entry(
+                        existing_entry,
+                        title=payload[CONF_PLC_NAME],
+                        data=new_data,
+                        options=new_options,
+                    )
+                finally:
+                    RELOADING_FROM_SETTINGS.reset(token)
                 await hass.config_entries.async_reload(existing_entry.entry_id)
                 updated += 1
                 continue
@@ -290,7 +522,6 @@ async def async_import_settings_from_yaml(  # noqa: PLR0912
     finally:
         state[AUTO_EXPORT_GUARD_KEY] = False
 
-    await async_export_settings_to_yaml(hass)
     return updated, created
 
 
@@ -329,13 +560,15 @@ async def async_register_settings_services(hass: HomeAssistant) -> None:
             created,
         )
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_EXPORT_SETTINGS,
         _handle_export,
         schema=export_schema,
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_IMPORT_SETTINGS,
         _handle_import,

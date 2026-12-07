@@ -1,15 +1,17 @@
 """Verify route credentials across setup, options flows, and YAML restores."""
 
+import asyncio
 import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import MappingProxyType
-from unittest.mock import patch
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import yaml
 from homeassistant import config_entries, data_entry_flow, loader
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry, entity_registry, frame
 from homeassistant.helpers.config_validation import custom_serializer
 from voluptuous_serialize import convert
@@ -230,7 +232,14 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(UPDATED_PASSWORD, str(conflict))
         self.hass.config_entries.options.async_abort(form["flow_id"])
         for fields, expected in (
-            ({"route_name": "New route name", "route_password": ""}, ORIGINAL_PASSWORD),
+            (
+                {
+                    "route_name": "New route name",
+                    "route_host": "ha.example",
+                    "route_password": "",
+                },
+                ORIGINAL_PASSWORD,
+            ),
             ({"route_password": UPDATED_PASSWORD}, UPDATED_PASSWORD),
             ({"clear_route_password": True}, ""),
         ):
@@ -256,6 +265,9 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(entry.data["route_password"], expected)
                 self.assertEqual(
                     self.connect.call_args.args[3]["route_password"], expected
+                )
+                self.assertEqual(
+                    self.connect.call_args.args[3]["route_host"], "ha.example"
                 )
                 self.assertNotIn("route_password", entry.options)
 
@@ -305,3 +317,123 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
         snapshot = self.config_dir / "ads_multi_settings.yaml"
         self.assertNotIn("route_password_secret", snapshot.read_text())
         self.assertEqual(secrets_path.read_text(), secrets)
+
+    async def test_an_invalid_second_plc_does_not_change_the_first(self):
+        await self.start_hass()
+        entry = self.make_entry()
+        await self.hass.config_entries.async_add(entry)
+        source = self.config_dir / "restore.yaml"
+        changed = {**PLC_SETTINGS, "plc_name": "Changed"}
+        invalid = {
+            **PLC_SETTINGS,
+            "ams_net_id": "192.0.2.11.1.1",
+            "variables": [
+                {"name": "output", "type": "BYTE", "writable": True, "max": 256}
+            ],
+        }
+
+        for second in (invalid, PLC_SETTINGS):
+            with self.subTest(second=second):
+                source.write_text(
+                    yaml.safe_dump({"version": 1, "entries": [changed, second]}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(HomeAssistantError):
+                    await async_import_settings_from_yaml(self.hass, str(source))
+                self.assertEqual(entry.title, "Test PLC")
+                self.assertEqual(
+                    self.hass.config_entries.async_entries(DOMAIN), [entry]
+                )
+        self.assertEqual(self.connect.call_count, 1)
+
+    async def test_exports_are_serialized_and_restricted_to_backup_paths(self):
+        await self.start_hass()
+        outside = Path(self.enterContext(TemporaryDirectory()))
+        path = outside / "backup.yaml"
+        with self.assertRaisesRegex(HomeAssistantError, "not permitted"):
+            await async_export_settings_to_yaml(self.hass, str(path))
+        self.hass.config.allowlist_external_dirs.add(outside)
+
+        results = await asyncio.gather(
+            *(async_export_settings_to_yaml(self.hass, str(path)) for _ in range(8))
+        )
+        self.assertEqual(results, [path] * 8)
+        self.assertEqual(list(outside.iterdir()), [path])
+        self.assertEqual(yaml.safe_load(path.read_text())["entries"], [])
+
+        other_yaml = self.config_dir / "existing.yaml"
+        other_yaml.write_text("test: original\n", encoding="utf-8")
+        with self.assertRaisesRegex(HomeAssistantError, "Cannot overwrite"):
+            await async_export_settings_to_yaml(self.hass, str(other_yaml))
+        self.assertEqual(other_yaml.read_text(), "test: original\n")
+
+    async def test_yaml_services_require_an_admin_for_user_calls(self):
+        await self.start_hass()
+        self.hass.auth = SimpleNamespace(
+            async_get_user=AsyncMock(
+                side_effect=lambda uid: SimpleNamespace(is_admin=uid == "admin")
+            )
+        )
+        for service in ("export_settings", "import_settings"):
+            with self.subTest(service=service), self.assertRaises(Unauthorized):
+                await self.hass.services.async_call(
+                    DOMAIN, service, blocking=True, context=Context(user_id="viewer")
+                )
+        await self.hass.services.async_call(
+            DOMAIN, "export_settings", blocking=True, context=Context(user_id="admin")
+        )
+        self.assertTrue((self.config_dir / "ads_multi_settings.yaml").is_file())
+
+    async def test_yaml_restore_assigns_unique_light_ids_and_refreshes_open_options(
+        self,
+    ):
+        await self.start_hass()
+        entry = self.make_entry({"variables": [{"name": "old", "type": "BOOL"}]})
+        await self.hass.config_entries.async_add(entry)
+        flow = await self.hass.config_entries.options.async_init(entry.entry_id)
+        self.assertEqual(flow["description_placeholders"]["variables"], "old")
+        form = await self.hass.config_entries.options.async_configure(
+            flow["flow_id"], {"next_step_id": "import_settings"}
+        )
+        source = self.write_import_file(
+            variables=[],
+            device_profiles=[
+                {
+                    "profile_type": "light",
+                    "name": label,
+                    "id": profile_id,
+                    "on_off": {"name": point, "type": "BOOL"},
+                }
+                for label, profile_id, point in (
+                    ("Hall 1", "hall_1", "first"),
+                    ("Hall-1", "hall_1", "second"),
+                    ("Porch", "hall_1_2", "third"),
+                )
+            ],
+        )
+        menu = await self.hass.config_entries.options.async_configure(
+            form["flow_id"], {"file_path": source}
+        )
+        self.assertEqual(menu["description_placeholders"]["variables"], "-")
+        await self.hass.config_entries.options.async_configure(
+            menu["flow_id"], {"next_step_id": "finish"}
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.options["variables"], [])
+        self.assertEqual(
+            [profile["id"] for profile in entry.options["device_profiles"]],
+            ["hall_1", "hall_1_3", "hall_1_2"],
+        )
+        self.assertEqual(self.connect.call_count, 2)
+
+        flow = await self.hass.config_entries.options.async_init(entry.entry_id)
+        form = await self.hass.config_entries.options.async_configure(
+            flow["flow_id"], {"next_step_id": "add_light"}
+        )
+        await self.hass.config_entries.options.async_configure(
+            form["flow_id"], {"profile_name": "Hall_1", "on_off_symbol": "fourth"}
+        )
+        self.assertEqual(
+            [profile["id"] for profile in entry.options["device_profiles"]],
+            ["hall_1", "hall_1_3", "hall_1_2", "hall_1_4"],
+        )

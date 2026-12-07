@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import socket
+from asyncio import Lock
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from .const import CONF_ASYNC_READ, DOMAIN
@@ -17,6 +19,13 @@ _LOGGER = logging.getLogger(__name__)
 DOMAIN_STATE_KEY = "__domain_state"
 SERVICES_REGISTERED_KEY = "services_registered"
 AUTO_EXPORT_GUARD_KEY = "auto_export_in_progress"
+SETTINGS_LOCK_KEY = "settings_lock"
+RELOADING_FROM_SETTINGS: ContextVar[str | None] = ContextVar(
+    "ads_multi_reloading_from_settings", default=None
+)
+AMS_NET_ID_OCTETS = 6
+MAX_OCTET_DIGITS = 3
+MAX_OCTET_VALUE = 255
 
 
 def domain_state(hass: HomeAssistant) -> dict[str, Any]:
@@ -28,6 +37,7 @@ def domain_state(hass: HomeAssistant) -> dict[str, Any]:
     state = {
         SERVICES_REGISTERED_KEY: False,
         AUTO_EXPORT_GUARD_KEY: False,
+        SETTINGS_LOCK_KEY: Lock(),
     }
     hass.data[DOMAIN][DOMAIN_STATE_KEY] = state
     return state
@@ -40,6 +50,18 @@ def effective_option(entry: ConfigEntry, key: str, default: Any = None) -> Any:
     return entry.data.get(key, default)
 
 
+def is_ams_net_id(value: str) -> bool:
+    """Check that the AMS Net ID contains six octets in decimal notation."""
+    parts = value.split(".")
+    return len(parts) == AMS_NET_ID_OCTETS and all(
+        1 <= len(part) <= MAX_OCTET_DIGITS
+        and part.isascii()
+        and part.isdecimal()
+        and int(part) <= MAX_OCTET_VALUE
+        for part in parts
+    )
+
+
 def normalize_variables(variables: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalisoi muuttujalista ja lisää puuttuvat oletusarvot."""
     normalized: list[dict[str, Any]] = []
@@ -50,7 +72,7 @@ def normalize_variables(variables: list[dict[str, Any]]) -> list[dict[str, Any]]
     return normalized
 
 
-def resolve_local_ip(target_ip: str) -> str:
+def resolve_local_ip(target_ip: str, *, fallback_to_target: bool = True) -> str:
     """Päättele paikallinen lähde-IP, jota käytettäisiin kohde-IP:lle."""
     local_ip = target_ip
     try:
@@ -58,6 +80,8 @@ def resolve_local_ip(target_ip: str) -> str:
             sock.connect((target_ip, 1))
             local_ip = sock.getsockname()[0]
     except OSError as err:
+        if not fallback_to_target:
+            raise
         _LOGGER.warning(
             "Paikallisen IP-osoitteen päätteleminen epäonnistui kohteelle %s: %s. "
             "Käytetään fallbackia.",

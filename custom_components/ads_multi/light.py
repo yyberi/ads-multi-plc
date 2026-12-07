@@ -8,6 +8,7 @@ from homeassistant.components import light as light_comp
 from homeassistant.components.light import ColorMode, LightEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .ads_connection import INTEGER_BOUNDS
 from .const import (
     ATTR_AMS_NET_ID,
     ATTR_PLC_NAME,
@@ -32,7 +33,6 @@ if TYPE_CHECKING:
 
     from .coordinator import AdsPlcCoordinator
 
-INTEGER_TYPES = {"BYTE", "WORD", "DWORD", "INT", "DINT"}
 ATTR_BRIGHTNESS = light_comp.ATTR_BRIGHTNESS
 ATTR_COLOR_TEMP = getattr(light_comp, "ATTR_COLOR_TEMP", "color_temp")
 ATTR_COLOR_TEMP_KELVIN = getattr(
@@ -161,12 +161,10 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
                 await self._write_value(self._color_temp, kelvin_value)
 
         await self._write_value(self._on_off, value=True)
-        self.async_write_ha_state()
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Kytke valo pois päältä."""
         await self._write_value(self._on_off, value=False)
-        self.async_write_ha_state()
 
     def _read_value(self, point: dict[str, Any]) -> Any:
         if self.coordinator.data is None:
@@ -177,18 +175,11 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
         var_name = str(point[PROFILE_KEY_NAME])
         var_type = str(point[PROFILE_KEY_TYPE]).upper()
         cast_value = self._cast_for_type(value, var_type)
-        await self.hass.async_add_executor_job(
-            self.coordinator.write_variable,
-            var_name,
-            var_type,
-            cast_value,
-        )
-        if self.coordinator.data is not None:
-            self.coordinator.data[var_name] = cast_value
+        await self.coordinator.async_write_variable(var_name, var_type, cast_value)
 
     @staticmethod
     def _cast_for_type(value: Any, var_type: str) -> Any:
-        if var_type in INTEGER_TYPES:
+        if var_type in INTEGER_BOUNDS:
             return round(float(value))
         if var_type == "BOOL":
             return bool(value)

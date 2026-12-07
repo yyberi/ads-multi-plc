@@ -74,15 +74,7 @@ class AdsPlcSwitch(CoordinatorEntity, SwitchEntity):
     async def _write(self, *, value: bool) -> None:
         """Kirjoita arvo ja päivitä koordinaattorin data välittömästi."""
         var_name: str = self._variable["name"]
-        coordinator: AdsPlcCoordinator = self.coordinator
-
-        await self.hass.async_add_executor_job(
-            coordinator.write_variable, var_name, "BOOL", value
-        )
-        # Päivitä paikallinen cache välittömästi jotta UI reagoi nopeasti
-        if coordinator.data is not None:
-            coordinator.data[var_name] = value
-        self.async_write_ha_state()
+        await self.coordinator.async_write_variable(var_name, "BOOL", value)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

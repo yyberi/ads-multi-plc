@@ -11,6 +11,7 @@
           "ip_port": "ADS-portti",
           "enable_route_config": "Lisää ADS-reitti automaattisesti",
           "route_name": "Reitin nimi (vapaaehtoinen)",
+          "route_host": "Home Assistantin osoite PLC:ltä katsottuna (vapaaehtoinen)",
           "route_username": "PLC:n käyttäjänimi route-lisäämistä varten (vapaaehtoinen)",
           "route_password": "PLC:n salasana route-lisäämistä varten (vapaaehtoinen)"
         }
@@ -72,6 +73,7 @@
         "data": {
           "enable_route_config": "Lisää reitti automaattisesti",
           "route_name": "Reitin nimi",
+          "route_host": "Home Assistantin osoite PLC:ltä katsottuna (vapaaehtoinen)",
           "route_username": "PLC:n käyttäjänimi",
           "route_password": "Uusi PLC:n salasana",
           "clear_route_password": "Poista tallennettu salasana"
@@ -145,7 +147,7 @@
       "password_without_username": "Salasana vaatii käyttäjänimen.",
       "replace_or_clear_password": "Anna uusi salasana tai valitse tallennetun salasanan poistaminen.",
       "light_exists": "Samanniminen valo on jo olemassa.",
-      "invalid_range": "Maksimiarvon pitää olla suurempi kuin minimiarvo.",
+      "invalid_range": "Minimi- ja maksimiarvon pitää mahtua valitun PLC-tyypin alueelle. Maksimiarvon pitää olla suurempi kuin minimiarvo.",
       "light_name_required": "Valon nimi on pakollinen.",
       "light_on_off_required": "On/off ADS-symboli on pakollinen.",
       "export_failed": "Asetusten vienti epäonnistui.",

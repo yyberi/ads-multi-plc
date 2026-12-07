@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
@@ -15,7 +14,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .ads_connection import test_connection
+from .ads_connection import NUMERIC_BOUNDS, test_connection, validate_numeric_range
 from .const import (
     CONF_AMS_NET_ID,
     CONF_ASYNC_READ,
@@ -25,6 +24,7 @@ from .const import (
     CONF_IP_PORT,
     CONF_PLC_NAME,
     CONF_PROFILE_TYPE,
+    CONF_ROUTE_HOST,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
     CONF_ROUTE_USERNAME,
@@ -49,16 +49,20 @@ from .const import (
     SERVICE_FIELD_OVERWRITE_EXISTING,
     SERVICE_IMPORT_SETTINGS,
 )
-from .entity_profiles import ensure_profile_ids, slugify_profile_id
-from .helpers import effective_option, normalize_variables, resolve_sender_ams
+from .entity_profiles import (
+    available_light_profile_id,
+    ensure_profile_ids,
+    get_profiles_by_type,
+)
+from .helpers import (
+    effective_option,
+    is_ams_net_id,
+    normalize_variables,
+    resolve_sender_ams,
+)
 
 if TYPE_CHECKING:
     from homeassistant.data_entry_flow import FlowResult
-
-# AMS Net ID -formaatti: x.x.x.x.x.x (kuusi numeroa pisteiden välissä)
-AMS_NET_ID_PATTERN = re.compile(
-    r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"
-)
 
 CLEAR_ROUTE_PASSWORD = "clear_route_password"  # noqa: S105 - Form field name.
 ROUTE_PASSWORD_SELECTOR = TextSelector(
@@ -77,6 +81,7 @@ PLC_SCHEMA = vol.Schema(
         vol.Optional(CONF_ROUTE_USERNAME, default=""): str,
         vol.Optional(CONF_ROUTE_PASSWORD): ROUTE_PASSWORD_SELECTOR,
         vol.Optional(CONF_ROUTE_NAME, default=""): str,
+        vol.Optional(CONF_ROUTE_HOST, default=""): str,
     }
 )
 
@@ -95,7 +100,7 @@ VARIABLE_SCHEMA = vol.Schema(
     }
 )
 
-LIGHT_NUMERIC_TYPES = ["BYTE", "WORD", "DWORD", "INT", "DINT", "REAL", "LREAL"]
+LIGHT_NUMERIC_TYPES = list(NUMERIC_BOUNDS)
 
 LIGHT_PROFILE_SCHEMA = vol.Schema(
     {
@@ -133,10 +138,12 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if password and not username:
                 errors[CONF_ROUTE_USERNAME] = "password_without_username"
             # Validoi AMS Net ID -formaatti
-            elif not AMS_NET_ID_PATTERN.match(user_input[CONF_AMS_NET_ID]):
+            elif not is_ams_net_id(user_input[CONF_AMS_NET_ID]):
                 errors[CONF_AMS_NET_ID] = "invalid_ams_net_id"
             else:
-                sender_ams = resolve_sender_ams(user_input[CONF_IP_ADDRESS])
+                sender_ams = await self.hass.async_add_executor_job(
+                    resolve_sender_ams, user_input[CONF_IP_ADDRESS]
+                )
                 # Testaa yhteys (route-parametrit välitetään testille)
                 can_connect = await self.hass.async_add_executor_job(
                     test_connection,
@@ -147,6 +154,7 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_ENABLE_ROUTE: user_input.get(CONF_ENABLE_ROUTE, False),
                         CONF_SENDER_AMS: sender_ams,
                         CONF_ROUTE_NAME: user_input.get(CONF_ROUTE_NAME, ""),
+                        CONF_ROUTE_HOST: user_input.get(CONF_ROUTE_HOST, "").strip(),
                         CONF_ROUTE_USERNAME: username,
                         CONF_ROUTE_PASSWORD: password,
                     },
@@ -163,6 +171,9 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     plc_data[CONF_SENDER_AMS] = sender_ams
                     plc_data[CONF_ROUTE_USERNAME] = username
                     plc_data[CONF_ROUTE_PASSWORD] = password
+                    plc_data[CONF_ROUTE_HOST] = user_input.get(
+                        CONF_ROUTE_HOST, ""
+                    ).strip()
                     return self.async_create_entry(
                         title=plc_data[CONF_PLC_NAME],
                         data={
@@ -198,6 +209,9 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(ams_net_id)
         self._abort_if_unique_id_configured()
 
+        sender_ams = user_input.get(
+            CONF_SENDER_AMS
+        ) or await self.hass.async_add_executor_job(resolve_sender_ams, ip_address)
         data = {
             CONF_PLC_NAME: plc_name,
             CONF_AMS_NET_ID: ams_net_id,
@@ -209,11 +223,10 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ),
             CONF_ENABLE_ROUTE: bool(user_input.get(CONF_ENABLE_ROUTE, False)),
             CONF_ROUTE_NAME: str(user_input.get(CONF_ROUTE_NAME, "")),
+            CONF_ROUTE_HOST: str(user_input.get(CONF_ROUTE_HOST, "")).strip(),
             CONF_ROUTE_USERNAME: str(user_input.get(CONF_ROUTE_USERNAME, "")).strip(),
             CONF_ROUTE_PASSWORD: str(user_input.get(CONF_ROUTE_PASSWORD, "")),
-            CONF_SENDER_AMS: str(
-                user_input.get(CONF_SENDER_AMS) or resolve_sender_ams(ip_address)
-            ),
+            CONF_SENDER_AMS: str(sender_ams),
         }
         return self.async_create_entry(
             title=plc_name,
@@ -238,14 +251,12 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Päävalikko: valitse toiminto."""
         # Alustetaan tässä koska __init__ ei ole käytössä uusissa HA-versioissa
-        if not hasattr(self, "_variables"):
-            self._variables = normalize_variables(
-                effective_option(self.config_entry, CONF_VARIABLES, []) or []
-            )
-        if not hasattr(self, "_device_profiles"):
-            self._device_profiles = ensure_profile_ids(
-                effective_option(self.config_entry, CONF_DEVICE_PROFILES, []) or []
-            )
+        self._variables = normalize_variables(
+            effective_option(self.config_entry, CONF_VARIABLES, []) or []
+        )
+        self._device_profiles = ensure_profile_ids(
+            effective_option(self.config_entry, CONF_DEVICE_PROFILES, []) or []
+        )
 
         names = ", ".join(v["name"] for v in self._variables) or "-"
         lights = (
@@ -286,12 +297,14 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         entry = self.config_entry
         enabled = effective_option(entry, CONF_ENABLE_ROUTE, default=False)
         route_name = effective_option(entry, CONF_ROUTE_NAME, "")
+        route_host = effective_option(entry, CONF_ROUTE_HOST, "")
         username = effective_option(entry, CONF_ROUTE_USERNAME, "")
         errors: dict[str, str] = {}
 
         if user_input is not None:
             enabled = user_input.get(CONF_ENABLE_ROUTE, enabled)
             route_name = user_input.get(CONF_ROUTE_NAME, route_name)
+            route_host = user_input.get(CONF_ROUTE_HOST, route_host).strip()
             username = user_input.get(CONF_ROUTE_USERNAME, username).strip()
             new_password = user_input.get(CONF_ROUTE_PASSWORD, "")
             clear_password = user_input.get(CLEAR_ROUTE_PASSWORD, False)
@@ -319,6 +332,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                         **options,
                         CONF_ENABLE_ROUTE: enabled,
                         CONF_ROUTE_NAME: route_name,
+                        CONF_ROUTE_HOST: route_host,
                     },
                 )
                 return self.async_abort(reason="route_settings_saved")
@@ -329,6 +343,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                 {
                     vol.Optional(CONF_ENABLE_ROUTE, default=enabled): bool,
                     vol.Optional(CONF_ROUTE_NAME, default=route_name): str,
+                    vol.Optional(CONF_ROUTE_HOST, default=route_host): str,
                     vol.Optional(CONF_ROUTE_USERNAME, default=username): str,
                     vol.Optional(CONF_ROUTE_PASSWORD): ROUTE_PASSWORD_SELECTOR,
                     vol.Optional(CLEAR_ROUTE_PASSWORD, default=False): bool,
@@ -664,23 +679,49 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         color_temp_symbol = user_input.get("color_temp_symbol", "").strip()
         brightness_min = float(user_input.get("brightness_min", 0))
         brightness_max = float(user_input.get("brightness_max", 100))
+        brightness_type = user_input.get("brightness_type", "INT")
         color_temp_min = float(user_input.get("color_temp_min", 2700))
         color_temp_max = float(user_input.get("color_temp_max", 6500))
+        color_temp_type = user_input.get("color_temp_type", "INT")
 
-        if brightness_symbol and brightness_max <= brightness_min:
-            errors["brightness_max"] = "invalid_range"
-            return errors, None
-        if color_temp_symbol and color_temp_max <= color_temp_min:
-            errors["color_temp_max"] = "invalid_range"
+        for scale, symbol, var_type, minimum, maximum in (
+            (
+                "brightness",
+                brightness_symbol,
+                brightness_type,
+                brightness_min,
+                brightness_max,
+            ),
+            (
+                "color_temp",
+                color_temp_symbol,
+                color_temp_type,
+                color_temp_min,
+                color_temp_max,
+            ),
+        ):
+            if symbol:
+                try:
+                    validate_numeric_range(var_type, minimum, maximum)
+                except ValueError:
+                    errors[f"{scale}_max"] = "invalid_range"
+        if errors:
             return errors, None
 
-        profile_id = ""
-        if current_name:
-            current_profile = self._find_light_profile(current_name)
-            if current_profile is not None:
-                profile_id = str(current_profile.get(PROFILE_KEY_ID, "")).strip()
+        current_profile = (
+            self._find_light_profile(current_name) if current_name else None
+        )
+        profile_id = str((current_profile or {}).get(PROFILE_KEY_ID, "")).strip()
         if not profile_id:
-            profile_id = slugify_profile_id(profile_name)
+            profile_id = available_light_profile_id(
+                profile_name,
+                {
+                    profile[PROFILE_KEY_ID]
+                    for profile in get_profiles_by_type(
+                        self._device_profiles, PROFILE_TYPE_LIGHT
+                    )
+                },
+            )
 
         profile = {
             CONF_PROFILE_TYPE: PROFILE_TYPE_LIGHT,
@@ -694,14 +735,14 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         if brightness_symbol:
             profile[LIGHT_KEY_BRIGHTNESS] = {
                 PROFILE_KEY_NAME: brightness_symbol,
-                PROFILE_KEY_TYPE: user_input.get("brightness_type", "INT"),
+                PROFILE_KEY_TYPE: brightness_type,
                 PROFILE_KEY_MIN: brightness_min,
                 PROFILE_KEY_MAX: brightness_max,
             }
         if color_temp_symbol:
             profile[LIGHT_KEY_COLOR_TEMP] = {
                 PROFILE_KEY_NAME: color_temp_symbol,
-                PROFILE_KEY_TYPE: user_input.get("color_temp_type", "INT"),
+                PROFILE_KEY_TYPE: color_temp_type,
                 PROFILE_KEY_MIN: color_temp_min,
                 PROFILE_KEY_MAX: color_temp_max,
             }

@@ -16,7 +16,7 @@ Updating this reference directory does not update the ADS integration.
 - The original upstream commit was not recorded and remains unknown.
 - GitHub workflows and Dependabot configuration were added separately in
   `57bfaee8664c7b3bba8aaf50dcc7f3eb7b668154`.
-- Last upstream review: **2026-09-15**.
+- Last upstream review: **2026-12-07**.
 - Reviewed upstream commit:
   [`cd399dac2a7e88d899dd62b3f5d8bbf91f1adadd`](https://github.com/ludeeus/integration_blueprint/commit/cd399dac2a7e88d899dd62b3f5d8bbf91f1adadd).
 
@@ -31,6 +31,10 @@ Upstream uses split requirements files, enables Renovate by default, and passes
 applied here. This project retains its own scripts, Dependabot configuration,
 and ADS implementation. Review these existing differences as well as new
 upstream changes when planning an update.
+
+The 2026-12-07 review confirmed that upstream `main` still points to the
+reviewed commit. Two candidates for a separate CI update are disabling
+checkout credential persistence and installing only Ruff in the lint job.
 
 ## Reviewing and applying upstream changes
 

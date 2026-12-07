@@ -65,6 +65,9 @@ During initial setup, provide:
   - enable automatic route creation
   - route name
   - PLC username/password for route creation
+  - Home Assistant hostname or IP address as seen by the PLC. Leave the field
+    blank to use the local address selected for the route to that PLC. Set it
+    explicitly if the PLC reaches Home Assistant through a container host or NAT.
 
 After connection test succeeds, the PLC entry is created.
 
@@ -84,15 +87,19 @@ Integration keeps a YAML snapshot of all ADS Multi config entries in:
 
 The snapshot is updated automatically when entries are set up or updated.
 
-You can also trigger export/import manually via service actions:
+Home Assistant administrators can trigger export/import manually via service actions:
 
 - `ads_multi.export_settings`
 - `ads_multi.import_settings`
 
 Optional service fields:
 
-- `file_path`: custom source/target path
+- `file_path`: custom `.yaml` or `.yml` path in the Home Assistant configuration
+  directory or in an `allowlist_external_dirs` directory. Exports can replace
+  an existing ADS Multi settings snapshot at that path.
 - `overwrite_existing` (import only, default `true`)
+
+An import validates every PLC entry before applying the settings.
 
 ### Route passwords and secrets
 
@@ -195,12 +202,16 @@ Light profile points are automatically treated as async-read points, so external
 - Used for regular variables
 - Also used as fallback if notification subscription fails
 - Poll interval is controlled by `DEFAULT_UPDATE_INTERVAL` in `const.py` (default 30 seconds)
+- If a symbol read fails while the PLC is reachable, its value becomes unknown.
 
 ### ADS notifications (asynchronous)
 
 - Used when `async_read` is enabled for a variable
 - Also used automatically for light profile points
-- Subscriptions are created when the entry is set up and released on unload
+- Notifications update the state as they arrive. Polling keeps its own schedule.
+- The integration checks the PLC connection at each polling interval, including
+  connections configured entirely for notifications. A lost connection makes
+  its entities unavailable. Subscriptions are recreated on reconnect.
 
 ## Entity Mapping
 
@@ -212,6 +223,10 @@ Light profile points are automatically treated as async-read points, so external
 | `BYTE/WORD/DWORD/INT/DINT/REAL/LREAL` | Yes | `number` |
 | `STRING` | No | `sensor` |
 | Light profile | N/A | `light` |
+
+Numeric writes must fit both the configured limits and the PLC data type. For
+example, a `BYTE` accepts whole numbers from 0 to 255. Invalid values are
+rejected before an ADS write.
 
 ## Diagnostics
 

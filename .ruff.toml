@@ -1,6 +1,7 @@
 # The contents of this file is based on https://github.com/home-assistant/core/blob/dev/pyproject.toml
 
-target-version = "py314"
+# Match the Python syntax floor of the minimum Home Assistant version in hacs.json.
+target-version = "py39"
 
 [lint]
 select = [

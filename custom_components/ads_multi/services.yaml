@@ -1,21 +1,21 @@
 export_settings:
   name: Vie asetukset YAML-tiedostoon
-  description: Vie kaikki ADS Multi -integraation asetukset YAML-tiedostoon.
+  description: Vie kaikki ADS Multi -integraation asetukset YAML-tiedostoon. Toiminto edellyttää ylläpitäjää.
   fields:
     file_path:
       name: Tiedostopolku
-      description: "Valinnainen kohdepolku. Oletus: /config/ads_multi_settings.yaml"
+      description: "Valinnainen YAML-polku asetushakemistossa tai Home Assistantin sallimassa hakemistossa. Oletus on /config/ads_multi_settings.yaml."
       required: false
       selector:
         text:
 
 import_settings:
   name: Palauta asetukset YAML-tiedostosta
-  description: Lukee YAML-tiedoston ja päivittää/luo ADS Multi -PLC entryt.
+  description: Tarkistaa YAML-tiedoston ja päivittää tai luo ADS Multi -PLC-tietueet. Toiminto edellyttää ylläpitäjää.
   fields:
     file_path:
       name: Tiedostopolku
-      description: "Valinnainen lähdepolku. Oletus: /config/ads_multi_settings.yaml"
+      description: "Valinnainen YAML-polku asetushakemistossa tai Home Assistantin sallimassa hakemistossa. Oletus on /config/ads_multi_settings.yaml."
       required: false
       selector:
         text:

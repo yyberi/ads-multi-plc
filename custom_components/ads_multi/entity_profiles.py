@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from itertools import count
 from typing import Any
 
 from .const import (
@@ -27,20 +28,42 @@ def slugify_profile_id(value: str) -> str:
     return slug or "light"
 
 
+def available_light_profile_id(value: str, used_ids: set[str]) -> str:
+    """Choose an unused entity ID without renaming existing lights."""
+    base = slugify_profile_id(value)
+    if base not in used_ids:
+        return base
+    return next(
+        candidate
+        for suffix in count(2)
+        if (candidate := f"{base}_{suffix}") not in used_ids
+    )
+
+
+def _preferred_light_id(profile: dict[str, Any]) -> str:
+    existing_id = str(profile.get(PROFILE_KEY_ID, "")).strip()
+    return slugify_profile_id(existing_id or str(profile.get(PROFILE_KEY_NAME, "")))
+
+
 def ensure_profile_ids(raw_profiles: Any) -> list[dict[str, Any]]:
     """Palauta profiilit listana ja varmista valoprofiileille pysyvä ID."""
     profiles = normalize_profiles(raw_profiles)
+    reserved_ids = {
+        _preferred_light_id(profile)
+        for profile in get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
+    }
+    used_ids: set[str] = set()
     normalized: list[dict[str, Any]] = []
     for profile in profiles:
         item = dict(profile)
         if str(item.get(CONF_PROFILE_TYPE, "")).lower() == PROFILE_TYPE_LIGHT:
-            existing_id = str(item.get(PROFILE_KEY_ID, "")).strip()
-            if existing_id:
-                item[PROFILE_KEY_ID] = slugify_profile_id(existing_id)
-            else:
-                item[PROFILE_KEY_ID] = slugify_profile_id(
-                    str(item.get(PROFILE_KEY_NAME, ""))
+            preferred_id = _preferred_light_id(item)
+            if preferred_id in used_ids:
+                preferred_id = available_light_profile_id(
+                    preferred_id, reserved_ids | used_ids
                 )
+            item[PROFILE_KEY_ID] = preferred_id
+            used_ids.add(preferred_id)
         normalized.append(item)
     return normalized
 

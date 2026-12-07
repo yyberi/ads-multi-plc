@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import pyads
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.ads_multi.coordinator import AdsPlcCoordinator
 
@@ -98,11 +99,13 @@ class ConnectionConcurrencyTests(unittest.TestCase):
             )
         self.run_together(
             [
-                coordinator.close_connection,
                 lambda: coordinator.write_variable("light0", "BOOL", False),
                 coordinator._read_polled_variables,
             ]
         )
+        coordinator.close_connection()
+        with self.assertRaises(HomeAssistantError):
+            coordinator.write_variable("light0", "BOOL", True)
         self.assertEqual(overlaps, [])
         self.assertEqual(sum(kind == "write" for kind, _ in calls), 11)
         self.assertEqual(sum(kind == "subscribe" for kind, _ in calls), 2)

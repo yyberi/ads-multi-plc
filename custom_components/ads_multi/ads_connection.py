@@ -3,21 +3,81 @@
 from __future__ import annotations
 
 import logging
+import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from typing import Any
 
 import pyads
+from homeassistant.exceptions import ServiceValidationError
 
 from .const import (
     CONF_ENABLE_ROUTE,
+    CONF_ROUTE_HOST,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
     CONF_ROUTE_USERNAME,
     CONF_SENDER_AMS,
 )
+from .helpers import resolve_local_ip
 
 _LOGGER = logging.getLogger(__name__)
+
+INTEGER_BOUNDS = {
+    "BYTE": (0, 255),
+    "WORD": (0, 65535),
+    "DWORD": (0, 4294967295),
+    "INT": (-32768, 32767),
+    "DINT": (-2147483648, 2147483647),
+}
+_REAL_MAX = float.fromhex("0x1.fffffep+127")
+NUMERIC_BOUNDS = {
+    **INTEGER_BOUNDS,
+    "REAL": (-_REAL_MAX, _REAL_MAX),
+    "LREAL": (-sys.float_info.max, sys.float_info.max),
+}
+ADS_TYPES = {
+    "BOOL": pyads.PLCTYPE_BOOL,
+    "BYTE": pyads.PLCTYPE_BYTE,
+    "WORD": pyads.PLCTYPE_WORD,
+    "DWORD": pyads.PLCTYPE_DWORD,
+    "INT": pyads.PLCTYPE_INT,
+    "DINT": pyads.PLCTYPE_DINT,
+    "REAL": pyads.PLCTYPE_REAL,
+    "LREAL": pyads.PLCTYPE_LREAL,
+    "TIME": pyads.PLCTYPE_TIME,
+    "STRING": pyads.PLCTYPE_STRING,
+}
+
+
+def validate_numeric_range(var_type: str, minimum: float, maximum: float) -> None:
+    """Validate configured limits against the PLC data type."""
+    low, high = NUMERIC_BOUNDS[var_type]
+    if not low <= minimum < maximum <= high:
+        msg = f"{var_type}: range must be within {low} to {high}, with min < max"
+        raise ValueError(msg)
+
+
+def validate_ads_write(var_type: str, value: Any) -> Any:
+    """Reject values that pyads would truncate, wrap, or overflow."""
+    if var_type not in ADS_TYPES:
+        msg = f"Unsupported ADS write type {var_type!r}"
+        raise ServiceValidationError(msg)
+    if var_type not in NUMERIC_BOUNDS:
+        return value
+
+    low, high = NUMERIC_BOUNDS[var_type]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not low <= value <= high
+        or (var_type in INTEGER_BOUNDS and value != int(value))
+    ):
+        msg = f"{value!r} is outside the supported range or precision for {var_type}"
+        raise ServiceValidationError(msg)
+    if var_type in INTEGER_BOUNDS:
+        return int(value)
+    return float(value)
 
 
 def get_pyads_version() -> str:
@@ -33,18 +93,7 @@ def get_pyads_version() -> str:
 
 def ads_type(type_str: str) -> type:
     """Muunna tyyppimerkkijono pyads-vakioksi."""
-    type_map = {
-        "BOOL": pyads.PLCTYPE_BOOL,
-        "BYTE": pyads.PLCTYPE_BYTE,
-        "WORD": pyads.PLCTYPE_WORD,
-        "DWORD": pyads.PLCTYPE_DWORD,
-        "INT": pyads.PLCTYPE_INT,
-        "DINT": pyads.PLCTYPE_DINT,
-        "REAL": pyads.PLCTYPE_REAL,
-        "LREAL": pyads.PLCTYPE_LREAL,
-        "STRING": pyads.PLCTYPE_STRING,
-    }
-    return type_map.get(type_str.upper(), pyads.PLCTYPE_REAL)
+    return ADS_TYPES.get(type_str.upper(), pyads.PLCTYPE_REAL)
 
 
 def add_ads_route(
@@ -57,6 +106,9 @@ def add_ads_route(
     route_name = route_config.get(CONF_ROUTE_NAME) or f"HA-{ams_net_id}"
     username = route_config.get(CONF_ROUTE_USERNAME) or ""
     password = route_config.get(CONF_ROUTE_PASSWORD) or ""
+    route_host = route_config.get(CONF_ROUTE_HOST) or resolve_local_ip(
+        ip_address, fallback_to_target=False
+    )
 
     _LOGGER.debug(
         "Route parametrit: sender_ams=%s, target_ams=%s, route_name=%s, username=%s",
@@ -76,7 +128,7 @@ def add_ads_route(
         )
         pyads.add_route_to_plc(
             sender_ams,
-            ip_address,
+            route_host,
             ip_address,
             username,
             password,

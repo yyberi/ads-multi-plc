@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import ctypes
 import logging
+from asyncio import Lock
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 import pyads
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .ads_connection import ads_type
+from .ads_connection import ads_type, validate_ads_write
 from .const import CONF_ASYNC_READ, PROFILE_TYPE_LIGHT
 from .entity_profiles import collect_profile_points, get_profiles_by_type
 
@@ -20,6 +23,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 _LOGGER = logging.getLogger(__name__)
+_ADS_TIMEOUT = 1861
 
 
 class AdsPlcCoordinator(DataUpdateCoordinator):
@@ -47,24 +51,27 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         # All synchronous connection operations run in executor threads.
         # Notification callbacks only schedule updates and must not take this lock.
         self._plc_lock = RLock()
+        self._write_lock = Lock()
+        self._closed = False
+        self._needs_reconnect = False
+        self._notifications_initialized = False
         self.plc_name = plc_name
         self.ams_net_id = ams_net_id
         self.variables = variables
         self.device_profiles = device_profiles
         self.read_points = self._build_read_points(variables, device_profiles)
-        self.poll_read_points, self._configured_async_read_points = (
+        self._configured_poll_points, self._configured_async_read_points = (
             self._split_read_points(self.read_points)
         )
+        self.poll_read_points = self._configured_poll_points.copy()
         self._read_point_type_by_name = {
             str(point["name"]): str(point["type"]).upper() for point in self.read_points
-        }
-        self._poll_point_keys = {
-            (point["name"], point["type"]) for point in self.poll_read_points
         }
         self._notification_handles: dict[str, tuple[int, int]] = {}
         self._notification_callbacks: dict[str, Any] = {}
         self._failed_async_subscriptions: set[str] = set()
-        self._async_values: dict[str, Any] = {}
+        self._notification_generation = 0
+        self._point_revisions: dict[str, int] = {}
 
     @property
     def configured_async_variable_count(self) -> int:
@@ -74,6 +81,8 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
     @property
     def active_async_subscription_count(self) -> int:
         """Palauta aktiivisten ADS-notification tilausten määrä."""
+        if self._needs_reconnect or self._closed:
+            return 0
         return len(self._notification_handles)
 
     @property
@@ -81,21 +90,15 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         """Palauta epäonnistuneiden async-tilausten määrä."""
         return len(self._failed_async_subscriptions)
 
-    async def async_setup_notifications(self) -> None:
-        """Luo ADS notification -tilaukset async-merkityille muuttujille."""
-        if not self._configured_async_read_points:
-            return
-        await self.hass.async_add_executor_job(self._setup_notifications)
-
-    async def async_release_notifications(self) -> None:
-        """Vapauta ADS notification -tilaukset."""
-        if not self._notification_handles:
-            return
-        await self.hass.async_add_executor_job(self._release_notifications)
-
-    def _setup_notifications(self) -> None:
+    def _setup_notifications(self) -> dict[str, Any]:
         """Luo ADS notificationit synkronisesti executor-säikeessä."""
         with self._plc_lock:
+            samples: dict[str, Any] = {}
+            self._failed_async_subscriptions.clear()
+            self.poll_read_points = self._configured_poll_points.copy()
+            if not self._configured_async_read_points:
+                return samples
+
             if not hasattr(self.plc, "add_device_notification") or not hasattr(
                 self.plc, "del_device_notification"
             ):
@@ -107,7 +110,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                 for point in self._configured_async_read_points:
                     self._register_poll_fallback(point)
                     self._failed_async_subscriptions.add(point["name"])
-                return
+                return samples
 
             if not hasattr(pyads, "NotificationAttrib") or not hasattr(
                 self.plc, "notification"
@@ -120,7 +123,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                 for point in self._configured_async_read_points:
                     self._register_poll_fallback(point)
                     self._failed_async_subscriptions.add(point["name"])
-                return
+                return samples
 
             for point in self._configured_async_read_points:
                 var_name = point["name"]
@@ -137,8 +140,11 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                         _timestamp: Any,
                         value: Any,
                         _var_name: str = var_name,
+                        _generation: int = self._notification_generation,
                     ) -> None:
-                        self._schedule_notification_update(_var_name, value)
+                        self._schedule_notification_update(
+                            _var_name, value, _generation
+                        )
 
                     handles = self.plc.add_device_notification(
                         var_name, attr, _notification_callback
@@ -156,10 +162,9 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                     self._notification_callbacks[var_name] = _notification_callback
 
                     try:
-                        self._async_values[var_name] = self.plc.read_by_name(
-                            var_name, plc_type
-                        )
+                        samples[var_name] = self.plc.read_by_name(var_name, plc_type)
                     except Exception as read_err:  # noqa: BLE001 - Notifications may still deliver values.
+                        samples[var_name] = None
                         _LOGGER.debug(
                             "PLC '%s': async-muuttujan '%s' "
                             "alkuarvon luku epäonnistui: %s",
@@ -184,14 +189,16 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                         var_name,
                         err,
                     )
+            return samples
 
     def _release_notifications(self) -> None:
         """Poista ADS notificationit synkronisesti executor-säikeessä."""
         with self._plc_lock:
+            self._notification_generation += 1
             for var_name, handles in list(self._notification_handles.items()):
                 try:
                     self.plc.del_device_notification(*handles)
-                except Exception as err:  # noqa: BLE001 - Isolate subscription failures per variable.
+                except Exception as err:  # noqa: BLE001, PERF203 - Isolate subscription failures per variable.
                     _LOGGER.warning(
                         "PLC '%s': async-tilauksen vapautus epäonnistui "
                         "muuttujalle '%s': %s",
@@ -205,11 +212,8 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
 
     def _register_poll_fallback(self, point: dict[str, str]) -> None:
         """Lisää muuttuja pollattavaksi, jos async-tilaus epäonnistui."""
-        key = (point["name"], point["type"])
-        if key in self._poll_point_keys:
-            return
-        self._poll_point_keys.add(key)
-        self.poll_read_points.append({"name": point["name"], "type": point["type"]})
+        if point not in self.poll_read_points:
+            self.poll_read_points.append(point)
 
     @staticmethod
     def _notification_size(plc_type: Any) -> int:
@@ -219,23 +223,36 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         except Exception:  # noqa: BLE001 - Preserve fallback for unsupported ctypes types.
             return 4
 
-    def _schedule_notification_update(self, var_name: str, value: Any) -> None:
+    def _schedule_notification_update(
+        self, var_name: str, value: Any, generation: int
+    ) -> None:
         """Aja notification-päivitys säikeiturvallisesti HA event loopissa."""
         self.hass.loop.call_soon_threadsafe(
             self._handle_notification_update,
             var_name,
             value,
+            generation,
         )
 
-    def _handle_notification_update(self, var_name: str, value: Any) -> None:
+    @callback
+    def _handle_notification_update(
+        self, var_name: str, value: Any, generation: int
+    ) -> None:
         """Päivitä koordinaattorin data notificationin saapuessa."""
-        if var_name not in self._notification_handles:
+        if (
+            generation != self._notification_generation
+            or var_name not in self._notification_handles
+        ):
             return
         normalized_value = self._normalize_notification_value(var_name, value)
-        self._async_values[var_name] = normalized_value
-        updated_data = dict(self.data or {})
-        updated_data[var_name] = normalized_value
-        self.async_set_updated_data(updated_data)
+        self._publish_point(var_name, normalized_value)
+
+    @callback
+    def _publish_point(self, var_name: str, value: Any) -> None:
+        """Publish a PLC update without postponing the next scheduled read."""
+        self._point_revisions[var_name] = self._point_revisions.get(var_name, 0) + 1
+        self.data = {**(self.data or {}), var_name: value}
+        self.async_update_listeners()
 
     def _normalize_notification_value(self, var_name: str, value: Any) -> Any:
         """Normalisoi notification-arvo määritellyn ADS-tyypin mukaan."""
@@ -275,16 +292,62 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Päivitä data pollingilla ja ADS-notificationeilla."""
+        revisions = self._point_revisions.copy()
         try:
-            return await self.hass.async_add_executor_job(self._read_polled_variables)
+            samples = await self.hass.async_add_executor_job(self._refresh_plc)
         except pyads.ADSError as err:
             msg = f"PLC '{self.plc_name}' lukuvirhe: {err}"
             raise UpdateFailed(msg) from err
 
+        data = dict(self.data or {})
+        data.update(
+            (name, value)
+            for name, value in samples.items()
+            if revisions.get(name) == self._point_revisions.get(name)
+        )
+        return data
+
+    def _refresh_plc(self) -> dict[str, Any]:
+        """Check PLC reachability, recover subscriptions, and read polled symbols."""
+        with self._plc_lock:
+            if self._closed:
+                msg = f"PLC '{self.plc_name}' connection has been closed"
+                raise UpdateFailed(msg)
+
+            try:
+                if self._needs_reconnect:
+                    self._release_notifications()
+                    self.plc.close()
+                    self.plc.open()
+                self._check_plc_state()
+
+                samples = {}
+                if not self._notifications_initialized:
+                    samples = self._setup_notifications()
+                    self._notifications_initialized = True
+                polled = self._read_polled_variables()
+                if polled and all(value is None for value in polled.values()):
+                    self._check_plc_state()
+                samples.update(polled)
+            except (pyads.ADSError, UpdateFailed):
+                self._needs_reconnect = True
+                self._notifications_initialized = False
+                # Mark the outage before attempting cleanup calls to an offline PLC.
+                self._notification_generation += 1
+                raise
+
+            self._needs_reconnect = False
+            return samples
+
+    def _check_plc_state(self) -> None:
+        if self.plc.read_state() is None:
+            msg = f"PLC '{self.plc_name}' did not return its ADS state"
+            raise UpdateFailed(msg)
+
     def _read_polled_variables(self) -> dict[str, Any]:
         """Synkroninen polling-luku executor-säikeessä."""
         with self._plc_lock:
-            data: dict[str, Any] = dict(self.data or {})
+            data: dict[str, Any] = {}
             for point in self.poll_read_points:
                 var_name: str = point["name"]
                 var_type: str = point["type"]
@@ -292,18 +355,15 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                     value = self.plc.read_by_name(var_name, ads_type(var_type))
                     data[var_name] = value
                 except pyads.ADSError as err:
+                    if getattr(err, "err_code", None) == _ADS_TIMEOUT:
+                        self._check_plc_state()
                     _LOGGER.warning(
                         "PLC '%s': muuttujaa '%s' ei voitu lukea: %s",
                         self.plc_name,
                         var_name,
                         err,
                     )
-                    if self.data and var_name in self.data:
-                        data[var_name] = self.data[var_name]
-                    else:
-                        data[var_name] = None
-
-            data.update(self._async_values)
+                    data[var_name] = None
             return data
 
     @staticmethod
@@ -372,13 +432,32 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                 poll_points.append(normalized)
         return poll_points, async_points
 
-    def write_variable(self, var_name: str, var_type: str, value: Any) -> None:
+    async def async_write_variable(
+        self, var_name: str, var_type: str, value: Any
+    ) -> None:
+        """Write and publish a value unless the PLC sent a newer notification."""
+        async with self._write_lock:
+            revision = self._point_revisions.get(var_name)
+            value = await self.hass.async_add_executor_job(
+                self.write_variable, var_name, var_type, value
+            )
+            if revision == self._point_revisions.get(var_name):
+                self._publish_point(var_name, value)
+
+    def write_variable(self, var_name: str, var_type: str, value: Any) -> Any:
         """Kirjoita arvo PLC:lle executor-säikeessä."""
+        var_type = var_type.upper()
+        value = validate_ads_write(var_type, value)
         with self._plc_lock:
+            if self._closed or self._needs_reconnect:
+                msg = f"PLC '{self.plc_name}' is unavailable"
+                raise HomeAssistantError(msg)
             self.plc.write_by_name(var_name, value, ads_type(var_type))
+        return value
 
     def close_connection(self) -> None:
         """Release subscriptions and close after pending ADS work finishes."""
         with self._plc_lock:
+            self._closed = True
             self._release_notifications()
             self.plc.close()

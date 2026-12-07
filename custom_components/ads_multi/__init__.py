@@ -18,6 +18,7 @@ from .const import (
     CONF_IP_ADDRESS,
     CONF_IP_PORT,
     CONF_PLC_NAME,
+    CONF_ROUTE_HOST,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
     CONF_ROUTE_PASSWORD_SECRET,
@@ -35,6 +36,7 @@ from .coordinator import AdsPlcCoordinator
 from .entity_profiles import ensure_profile_ids
 from .helpers import (
     AUTO_EXPORT_GUARD_KEY,
+    RELOADING_FROM_SETTINGS,
     domain_state,
     effective_option,
     normalize_variables,
@@ -94,7 +96,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ams_net_id = entry.data[CONF_AMS_NET_ID]
     ip_address = entry.data[CONF_IP_ADDRESS]
     ip_port = entry.data.get(CONF_IP_PORT, DEFAULT_PORT)
-    local_ip = resolve_local_ip(ip_address)
+    local_ip = await hass.async_add_executor_job(resolve_local_ip, ip_address)
     sender_ams = effective_option(entry, CONF_SENDER_AMS, "") or sender_ams_from_ip(
         local_ip
     )
@@ -106,6 +108,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_ENABLE_ROUTE: effective_option(entry, CONF_ENABLE_ROUTE, default=False),
         CONF_SENDER_AMS: sender_ams,
         CONF_ROUTE_NAME: effective_option(entry, CONF_ROUTE_NAME, ""),
+        CONF_ROUTE_HOST: effective_option(entry, CONF_ROUTE_HOST, ""),
         CONF_ROUTE_USERNAME: entry.data.get(CONF_ROUTE_USERNAME, ""),
         CONF_ROUTE_PASSWORD: entry.data.get(CONF_ROUTE_PASSWORD, ""),
     }
@@ -133,7 +136,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     try:
-        await coordinator.async_setup_notifications()
         await coordinator.async_config_entry_first_refresh()
     except Exception:
         await hass.async_add_executor_job(coordinator.close_connection)
@@ -166,6 +168,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Lataa entry uudelleen kun asetukset muuttuvat."""
+    if RELOADING_FROM_SETTINGS.get() == entry.entry_id:
+        return
     state = domain_state(hass)
     if not state.get(AUTO_EXPORT_GUARD_KEY, False):
         try:

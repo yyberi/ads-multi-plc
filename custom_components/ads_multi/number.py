@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .ads_connection import INTEGER_BOUNDS, NUMERIC_BOUNDS
 from .const import ATTR_AMS_NET_ID, ATTR_PLC_NAME, ATTR_VAR_NAME, ATTR_VAR_TYPE, DOMAIN
 
 if TYPE_CHECKING:
@@ -15,8 +17,6 @@ if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
     from .coordinator import AdsPlcCoordinator
-
-NUMERIC_TYPES = {"BYTE", "WORD", "DWORD", "INT", "DINT", "REAL", "LREAL"}
 
 
 async def async_setup_entry(
@@ -32,7 +32,7 @@ async def async_setup_entry(
     entities = [
         AdsPlcNumber(coordinator, var, entry)
         for var in variables
-        if var["type"].upper() in NUMERIC_TYPES and var.get("writable", False)
+        if var["type"].upper() in NUMERIC_BOUNDS and var.get("writable", False)
     ]
     async_add_entities(entities)
 
@@ -59,20 +59,18 @@ class AdsPlcNumber(CoordinatorEntity, NumberEntity):
         self._attr_native_unit_of_measurement = variable.get("unit") or None
         self._attr_mode = NumberMode.BOX
 
-        # Rajoitukset config-datasta tai oletusarvot tyypin mukaan
         var_type = variable["type"].upper()
-        if var_type in ("REAL", "LREAL"):
-            self._attr_native_min_value = variable.get("min", -1e6)
-            self._attr_native_max_value = variable.get("max", 1e6)
-            self._attr_native_step = variable.get("step", 0.1)
-        elif var_type in ("INT", "DINT"):
-            self._attr_native_min_value = variable.get("min", -32768)
-            self._attr_native_max_value = variable.get("max", 32767)
-            self._attr_native_step = variable.get("step", 1)
-        else:  # BYTE, WORD, DWORD
-            self._attr_native_min_value = variable.get("min", 0)
-            self._attr_native_max_value = variable.get("max", 65535)
-            self._attr_native_step = variable.get("step", 1)
+        low, high = NUMERIC_BOUNDS[var_type]
+        default_low, default_high = (
+            (low, high) if var_type in INTEGER_BOUNDS else (-1e6, 1e6)
+        )
+        self._attr_native_min_value = max(float(variable.get("min", default_low)), low)
+        self._attr_native_max_value = min(
+            float(variable.get("max", default_high)), high
+        )
+        self._attr_native_step = variable.get(
+            "step", 1 if var_type in INTEGER_BOUNDS else 0.1
+        )
 
     @property
     def native_value(self) -> float | None:
@@ -86,20 +84,13 @@ class AdsPlcNumber(CoordinatorEntity, NumberEntity):
         """Kirjoita uusi arvo PLC:lle."""
         var_name: str = self._variable["name"]
         var_type: str = self._variable["type"]
-        coordinator: AdsPlcCoordinator = self.coordinator
-
-        # Kokonaislukutyypit → cast int
-        if var_type.upper() in ("BYTE", "WORD", "DWORD", "INT", "DINT"):
-            write_value = int(value)
-        else:
-            write_value = value
-
-        await self.hass.async_add_executor_job(
-            coordinator.write_variable, var_name, var_type, write_value
-        )
-        if coordinator.data is not None:
-            coordinator.data[var_name] = write_value
-        self.async_write_ha_state()
+        if not self.native_min_value <= value <= self.native_max_value:
+            msg = (
+                f"{var_name}: value must be within "
+                f"{self.native_min_value} to {self.native_max_value}"
+            )
+            raise ServiceValidationError(msg)
+        await self.coordinator.async_write_variable(var_name, var_type, value)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

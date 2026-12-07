@@ -9,6 +9,11 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .ads_connection import test_connection
 from .const import (
@@ -22,10 +27,11 @@ from .const import (
     CONF_PROFILE_TYPE,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
-    CONF_ROUTE_PASSWORD_SECRET,
     CONF_ROUTE_USERNAME,
     CONF_SENDER_AMS,
     CONF_VARIABLES,
+    CONFIG_ENTRY_MINOR_VERSION,
+    CONFIG_ENTRY_VERSION,
     DEFAULT_PORT,
     DEFAULT_SETTINGS_FILE,
     DOMAIN,
@@ -44,7 +50,7 @@ from .const import (
     SERVICE_IMPORT_SETTINGS,
 )
 from .entity_profiles import ensure_profile_ids, slugify_profile_id
-from .helpers import normalize_variables, resolve_sender_ams
+from .helpers import effective_option, normalize_variables, resolve_sender_ams
 
 if TYPE_CHECKING:
     from homeassistant.data_entry_flow import FlowResult
@@ -52,6 +58,11 @@ if TYPE_CHECKING:
 # AMS Net ID -formaatti: x.x.x.x.x.x (kuusi numeroa pisteiden välissä)
 AMS_NET_ID_PATTERN = re.compile(
     r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"
+)
+
+CLEAR_ROUTE_PASSWORD = "clear_route_password"  # noqa: S105 - Form field name.
+ROUTE_PASSWORD_SELECTOR = TextSelector(
+    TextSelectorConfig(type=TextSelectorType.PASSWORD)
 )
 
 PLC_SCHEMA = vol.Schema(
@@ -64,7 +75,7 @@ PLC_SCHEMA = vol.Schema(
         ),
         vol.Optional(CONF_ENABLE_ROUTE, default=False): bool,
         vol.Optional(CONF_ROUTE_USERNAME, default=""): str,
-        vol.Optional(CONF_ROUTE_PASSWORD, default=""): str,
+        vol.Optional(CONF_ROUTE_PASSWORD): ROUTE_PASSWORD_SELECTOR,
         vol.Optional(CONF_ROUTE_NAME, default=""): str,
     }
 )
@@ -102,21 +113,12 @@ LIGHT_PROFILE_SCHEMA = vol.Schema(
     }
 )
 
-# Route-konfiguraation kaavio
-ROUTE_CONFIG_SCHEMA = vol.Schema(
-    {
-        vol.Optional(CONF_ENABLE_ROUTE, default=False): bool,
-        vol.Optional(CONF_ROUTE_NAME, default=""): str,
-        vol.Optional(CONF_ROUTE_USERNAME, default=""): str,
-        vol.Optional(CONF_ROUTE_PASSWORD, default=""): str,
-    }
-)
-
 
 class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Multi-vaiheinen config flow PLC:n lisäykselle."""
 
-    VERSION = 1
+    VERSION = CONFIG_ENTRY_VERSION
+    MINOR_VERSION = CONFIG_ENTRY_MINOR_VERSION
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -126,7 +128,7 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             # Validointi: salasana ilman käyttäjänimeä
-            password = user_input.get(CONF_ROUTE_PASSWORD, "").strip()
+            password = user_input.get(CONF_ROUTE_PASSWORD, "")
             username = user_input.get(CONF_ROUTE_USERNAME, "").strip()
             if password and not username:
                 errors[CONF_ROUTE_USERNAME] = "password_without_username"
@@ -208,15 +210,11 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_ENABLE_ROUTE: bool(user_input.get(CONF_ENABLE_ROUTE, False)),
             CONF_ROUTE_NAME: str(user_input.get(CONF_ROUTE_NAME, "")),
             CONF_ROUTE_USERNAME: str(user_input.get(CONF_ROUTE_USERNAME, "")).strip(),
-            CONF_ROUTE_PASSWORD: str(user_input.get(CONF_ROUTE_PASSWORD, "")).strip(),
+            CONF_ROUTE_PASSWORD: str(user_input.get(CONF_ROUTE_PASSWORD, "")),
             CONF_SENDER_AMS: str(
                 user_input.get(CONF_SENDER_AMS) or resolve_sender_ams(ip_address)
             ),
         }
-        secret_key = str(user_input.get(CONF_ROUTE_PASSWORD_SECRET, "")).strip()
-        if secret_key:
-            data[CONF_ROUTE_PASSWORD_SECRET] = secret_key
-
         return self.async_create_entry(
             title=plc_name,
             data=data,
@@ -242,13 +240,11 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         # Alustetaan tässä koska __init__ ei ole käytössä uusissa HA-versioissa
         if not hasattr(self, "_variables"):
             self._variables = normalize_variables(
-                self.config_entry.options.get(CONF_VARIABLES)
-                or self.config_entry.data.get(CONF_VARIABLES, [])
+                effective_option(self.config_entry, CONF_VARIABLES, []) or []
             )
         if not hasattr(self, "_device_profiles"):
             self._device_profiles = ensure_profile_ids(
-                self.config_entry.options.get(CONF_DEVICE_PROFILES)
-                or self.config_entry.data.get(CONF_DEVICE_PROFILES, [])
+                effective_option(self.config_entry, CONF_DEVICE_PROFILES, []) or []
             )
 
         names = ", ".join(v["name"] for v in self._variables) or "-"
@@ -287,64 +283,58 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Hallinnoi route-konfiguraatiota."""
+        entry = self.config_entry
+        enabled = effective_option(entry, CONF_ENABLE_ROUTE, default=False)
+        route_name = effective_option(entry, CONF_ROUTE_NAME, "")
+        username = effective_option(entry, CONF_ROUTE_USERNAME, "")
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            # Validointi: salasana ilman käyttäjänimeä
-            password = user_input.get(CONF_ROUTE_PASSWORD, "").strip()
-            username = user_input.get(CONF_ROUTE_USERNAME, "").strip()
-            if password and not username:
+            enabled = user_input.get(CONF_ENABLE_ROUTE, enabled)
+            route_name = user_input.get(CONF_ROUTE_NAME, route_name)
+            username = user_input.get(CONF_ROUTE_USERNAME, username).strip()
+            new_password = user_input.get(CONF_ROUTE_PASSWORD, "")
+            clear_password = user_input.get(CLEAR_ROUTE_PASSWORD, False)
+            password = (
+                ""
+                if clear_password
+                else (new_password or effective_option(entry, CONF_ROUTE_PASSWORD, ""))
+            )
+            if new_password and clear_password:
+                errors[CLEAR_ROUTE_PASSWORD] = "replace_or_clear_password"
+            elif password and not username:
                 errors[CONF_ROUTE_USERNAME] = "password_without_username"
             else:
-                sender_ams = (
-                    self.config_entry.options.get(CONF_SENDER_AMS)
-                    or self.config_entry.data.get(CONF_SENDER_AMS)
-                    or resolve_sender_ams(self.config_entry.data[CONF_IP_ADDRESS])
-                )
-                # Tallenna route-konfiguraatio
-                return self.async_create_entry(
-                    title="",
+                options = dict(entry.options)
+                options.pop(CONF_ROUTE_USERNAME, None)
+                options.pop(CONF_ROUTE_PASSWORD, None)
+                self.hass.config_entries.async_update_entry(
+                    entry,
                     data={
-                        CONF_VARIABLES: self._variables,
-                        CONF_DEVICE_PROFILES: self._device_profiles,
-                        CONF_ENABLE_ROUTE: user_input.get(CONF_ENABLE_ROUTE, False),
-                        CONF_ROUTE_NAME: user_input.get(CONF_ROUTE_NAME, ""),
+                        **entry.data,
                         CONF_ROUTE_USERNAME: username,
                         CONF_ROUTE_PASSWORD: password,
-                        CONF_SENDER_AMS: sender_ams,
-                        CONF_ROUTE_PASSWORD_SECRET: self.config_entry.options.get(
-                            CONF_ROUTE_PASSWORD_SECRET,
-                            self.config_entry.data.get(CONF_ROUTE_PASSWORD_SECRET, ""),
-                        ),
+                    },
+                    options={
+                        **options,
+                        CONF_ENABLE_ROUTE: enabled,
+                        CONF_ROUTE_NAME: route_name,
                     },
                 )
-
-        # Hae nykyiset route-asetukset config_entrystä
-        current_route_config = {
-            CONF_ENABLE_ROUTE: self.config_entry.options.get(CONF_ENABLE_ROUTE)
-            or self.config_entry.data.get(CONF_ENABLE_ROUTE, False),
-            CONF_ROUTE_NAME: self.config_entry.options.get(CONF_ROUTE_NAME)
-            or self.config_entry.data.get(CONF_ROUTE_NAME, ""),
-            CONF_ROUTE_USERNAME: self.config_entry.options.get(CONF_ROUTE_USERNAME)
-            or self.config_entry.data.get(CONF_ROUTE_USERNAME, ""),
-            CONF_ROUTE_PASSWORD: self.config_entry.options.get(CONF_ROUTE_PASSWORD)
-            or self.config_entry.data.get(CONF_ROUTE_PASSWORD, ""),
-        }
+                return self.async_abort(reason="route_settings_saved")
 
         return self.async_show_form(
             step_id="manage_route",
-            data_schema=ROUTE_CONFIG_SCHEMA.extend(
+            data_schema=vol.Schema(
                 {
-                    vol.Optional(
-                        CONF_ENABLE_ROUTE,
-                        default=current_route_config[CONF_ENABLE_ROUTE],
-                    ): bool
+                    vol.Optional(CONF_ENABLE_ROUTE, default=enabled): bool,
+                    vol.Optional(CONF_ROUTE_NAME, default=route_name): str,
+                    vol.Optional(CONF_ROUTE_USERNAME, default=username): str,
+                    vol.Optional(CONF_ROUTE_PASSWORD): ROUTE_PASSWORD_SELECTOR,
+                    vol.Optional(CLEAR_ROUTE_PASSWORD, default=False): bool,
                 }
             ),
             errors=errors,
-            description_placeholders={
-                "current_settings": str(current_route_config),
-            },
         )
 
     async def async_step_export_settings(
@@ -605,33 +595,9 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         return self.async_create_entry(
             title="",
             data={
+                **self.config_entry.options,
                 CONF_VARIABLES: self._variables,
                 CONF_DEVICE_PROFILES: self._device_profiles,
-                CONF_ENABLE_ROUTE: self.config_entry.options.get(
-                    CONF_ENABLE_ROUTE,
-                    self.config_entry.data.get(CONF_ENABLE_ROUTE, False),
-                ),
-                CONF_ROUTE_NAME: self.config_entry.options.get(
-                    CONF_ROUTE_NAME,
-                    self.config_entry.data.get(CONF_ROUTE_NAME, ""),
-                ),
-                CONF_ROUTE_USERNAME: self.config_entry.options.get(
-                    CONF_ROUTE_USERNAME,
-                    self.config_entry.data.get(CONF_ROUTE_USERNAME, ""),
-                ),
-                CONF_ROUTE_PASSWORD: self.config_entry.options.get(
-                    CONF_ROUTE_PASSWORD,
-                    self.config_entry.data.get(CONF_ROUTE_PASSWORD, ""),
-                ),
-                CONF_SENDER_AMS: self.config_entry.options.get(
-                    CONF_SENDER_AMS,
-                    self.config_entry.data.get(CONF_SENDER_AMS)
-                    or resolve_sender_ams(self.config_entry.data[CONF_IP_ADDRESS]),
-                ),
-                CONF_ROUTE_PASSWORD_SECRET: self.config_entry.options.get(
-                    CONF_ROUTE_PASSWORD_SECRET,
-                    self.config_entry.data.get(CONF_ROUTE_PASSWORD_SECRET, ""),
-                ),
             },
         )
 

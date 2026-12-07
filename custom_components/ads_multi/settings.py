@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -90,17 +89,9 @@ def _safe_write_yaml(path: Path, payload: dict[str, Any]) -> None:
     temp_path.replace(path)
 
 
-def _secret_key_for_ams(ams_net_id: str) -> str:
-    """Muodosta vakioitu secret-avain PLC-kohtaiselle salasanalle."""
-    suffix = re.sub(r"[^a-z0-9]+", "_", ams_net_id.lower()).strip("_")
-    if not suffix:
-        suffix = "plc"
-    return f"{DOMAIN}_route_password_{suffix}"
-
-
 def _entry_to_export_payload(entry: ConfigEntry) -> dict[str, Any]:
     """Muunna config entry serialisoitavaan muotoon."""
-    payload: dict[str, Any] = {
+    return {
         CONF_PLC_NAME: entry.data.get(CONF_PLC_NAME, ""),
         CONF_AMS_NET_ID: entry.data.get(CONF_AMS_NET_ID, ""),
         CONF_IP_ADDRESS: entry.data.get(CONF_IP_ADDRESS, ""),
@@ -118,10 +109,6 @@ def _entry_to_export_payload(entry: ConfigEntry) -> dict[str, Any]:
         CONF_ROUTE_USERNAME: effective_option(entry, CONF_ROUTE_USERNAME, ""),
         CONF_SENDER_AMS: effective_option(entry, CONF_SENDER_AMS, ""),
     }
-    secret_key = effective_option(entry, CONF_ROUTE_PASSWORD_SECRET, "")
-    if secret_key:
-        payload[SETTINGS_YAML_PASSWORD_SECRET_KEY] = str(secret_key)
-    return payload
 
 
 def _build_entry_data_from_payload(
@@ -144,24 +131,15 @@ def _build_entry_data_from_payload(
     }
 
 
-def _build_entry_options_from_payload(
-    payload: dict[str, Any],
-    route_password: str,
-) -> dict[str, Any]:
+def _build_entry_options_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Rakenna config entryn options importoitavasta payloadista."""
-    options = {
+    return {
         CONF_VARIABLES: normalize_variables(payload.get(CONF_VARIABLES, [])),
         CONF_DEVICE_PROFILES: ensure_profile_ids(payload.get(CONF_DEVICE_PROFILES, [])),
         CONF_ENABLE_ROUTE: bool(payload.get(CONF_ENABLE_ROUTE, False)),
         CONF_ROUTE_NAME: str(payload.get(CONF_ROUTE_NAME, "")),
-        CONF_ROUTE_USERNAME: str(payload.get(CONF_ROUTE_USERNAME, "")),
-        CONF_ROUTE_PASSWORD: route_password,
         CONF_SENDER_AMS: str(payload.get(CONF_SENDER_AMS, "")),
     }
-    secret_key = payload.get(SETTINGS_YAML_PASSWORD_SECRET_KEY, "")
-    if secret_key:
-        options[CONF_ROUTE_PASSWORD_SECRET] = str(secret_key)
-    return options
 
 
 def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
@@ -203,30 +181,16 @@ async def async_export_settings_to_yaml(
     """Vie integraation asetukset YAML-tiedostoon."""
     entries = hass.config_entries.async_entries(DOMAIN)
     settings_path = _settings_file_path(hass, path_override)
-    secrets_path = _secrets_file_path(hass)
-
-    exported_entries: list[dict[str, Any]] = []
-    secrets_payload = await hass.async_add_executor_job(_safe_read_yaml, secrets_path)
-
-    for entry in entries:
-        exported = _entry_to_export_payload(entry)
-        route_password = str(effective_option(entry, CONF_ROUTE_PASSWORD, "") or "")
-        if route_password:
-            secret_key = exported.get(
-                SETTINGS_YAML_PASSWORD_SECRET_KEY
-            ) or _secret_key_for_ams(str(exported[CONF_AMS_NET_ID]))
-            exported[SETTINGS_YAML_PASSWORD_SECRET_KEY] = secret_key
-            secrets_payload[secret_key] = route_password
-        exported_entries.append(exported)
 
     document = {
         SETTINGS_YAML_VERSION_KEY: SETTINGS_SCHEMA_VERSION,
         SETTINGS_YAML_EXPORTED_AT_KEY: datetime.now(UTC).isoformat(),
-        SETTINGS_YAML_ENTRIES_KEY: exported_entries,
+        SETTINGS_YAML_ENTRIES_KEY: [
+            _entry_to_export_payload(entry) for entry in entries
+        ],
     }
 
     await hass.async_add_executor_job(_safe_write_yaml, settings_path, document)
-    await hass.async_add_executor_job(_safe_write_yaml, secrets_path, secrets_payload)
     return settings_path
 
 
@@ -250,7 +214,12 @@ async def async_import_settings_from_yaml(  # noqa: PLR0912
         )
         raise HomeAssistantError(msg)
 
-    secrets_payload = await hass.async_add_executor_job(_safe_read_yaml, secrets_path)
+    payloads = [_validate_import_payload(raw_entry) for raw_entry in raw_entries]
+    secrets_payload = (
+        await hass.async_add_executor_job(_safe_read_yaml, secrets_path)
+        if any(payload.get(SETTINGS_YAML_PASSWORD_SECRET_KEY) for payload in payloads)
+        else {}
+    )
 
     existing_by_ams: dict[str, ConfigEntry] = {}
     for entry in hass.config_entries.async_entries(DOMAIN):
@@ -263,8 +232,7 @@ async def async_import_settings_from_yaml(  # noqa: PLR0912
     state = domain_state(hass)
     state[AUTO_EXPORT_GUARD_KEY] = True
     try:
-        for raw_entry in raw_entries:
-            payload = _validate_import_payload(raw_entry)
+        for payload in payloads:
             ams = payload[CONF_AMS_NET_ID]
 
             existing_entry = existing_by_ams.get(ams)
@@ -289,7 +257,7 @@ async def async_import_settings_from_yaml(  # noqa: PLR0912
 
             if existing_entry:
                 new_data = _build_entry_data_from_payload(payload, route_password)
-                new_options = _build_entry_options_from_payload(payload, route_password)
+                new_options = _build_entry_options_from_payload(payload)
                 hass.config_entries.async_update_entry(
                     existing_entry,
                     title=payload[CONF_PLC_NAME],

@@ -1,6 +1,8 @@
 """Vakiot Beckhoff ADS Multi-PLC integraatiolle."""
 
 DOMAIN = "ads_multi"
+CONFIG_ENTRY_VERSION = 1
+CONFIG_ENTRY_MINOR_VERSION = 2
 
 # Config entry -avaimet
 CONF_AMS_NET_ID = "ams_net_id"

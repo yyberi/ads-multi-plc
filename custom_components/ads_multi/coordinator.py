@@ -198,7 +198,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
             for var_name, handles in list(self._notification_handles.items()):
                 try:
                     self.plc.del_device_notification(*handles)
-                except Exception as err:  # noqa: BLE001 - Isolate subscription failures per variable.
+                except Exception as err:  # noqa: BLE001, PERF203 - Isolate subscription failures per variable.
                     _LOGGER.warning(
                         "PLC '%s': async-tilauksen vapautus epäonnistui "
                         "muuttujalle '%s': %s",
@@ -329,7 +329,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                 if polled and all(value is None for value in polled.values()):
                     self._check_plc_state()
                 samples.update(polled)
-            except pyads.ADSError, UpdateFailed:
+            except (pyads.ADSError, UpdateFailed):
                 self._needs_reconnect = True
                 self._notifications_initialized = False
                 # Mark the outage before attempting cleanup calls to an offline PLC.

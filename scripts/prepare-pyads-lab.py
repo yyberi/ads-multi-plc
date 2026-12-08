@@ -44,7 +44,7 @@ def main():
     manifest_path = build / "ads_multi/manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["requirements"] = [
-        "pyads==3.6.0" if requirement.startswith("pyads==") else requirement
+        "pyads==3.6.0" if requirement.startswith("pyads>=") else requirement
         for requirement in manifest["requirements"]
     ]
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")

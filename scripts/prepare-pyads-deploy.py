@@ -42,10 +42,11 @@ def main():
         f"pyads @ file:///config/custom_components/ads_multi/wheels/{wheel.name}"
         f"#sha256={digest}"
     )
-    if "pyads==3.6.0" not in manifest["requirements"]:
-        raise SystemExit("Expected pyads==3.6.0 in source manifest")
+    source_requirement = "pyads>=3.4.0"
+    if source_requirement not in manifest["requirements"]:
+        raise SystemExit(f"Expected {source_requirement} in source manifest")
     manifest["requirements"] = [
-        requirement if entry == "pyads==3.6.0" else entry
+        requirement if entry == source_requirement else entry
         for entry in manifest["requirements"]
     ]
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")

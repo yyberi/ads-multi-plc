@@ -26,7 +26,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
 ## Requirements
 
 - Home Assistant 2023.1+
-- `pyads == 3.6.0` (installed automatically via `manifest.json`)
+- `pyads >= 3.4.0` (installed automatically via `manifest.json`)
 - Network access to your PLC(s)
 - ADS route configured, or credentials available for automatic route setup
 
@@ -41,6 +41,7 @@ scripts/develop
 ```
 
 `scripts/setup` creates `.venv` and installs the development requirements.
+The test environment uses `pyads==3.4.0` to cover the minimum supported version.
 `scripts/develop` starts Home Assistant with this repository's `custom_components` directory on `PYTHONPATH`.
 If `python3` points to an older Python, run setup with `PYTHON_BIN=python3.13 scripts/setup`.
 
@@ -79,9 +80,8 @@ and verifies its `SHA256SUMS`. Experimental `3.6.0+ha.build1` wheels and the
 3.4.0 baseline are not selected. The image installs the wheel without accessing
 PyPI and checks that AdsLib loads and a local ADS port can open and close.
 The integration is copied into `.pyads-lab/<arch>/build/ads_multi`, with only
-that copy's manifest pinned to `pyads==3.6.0`, matching the development
-requirements and integration manifest. Normal setup installs version 3.6.0
-from the package index; the lab explicitly installs the locally built wheel.
+that copy's manifest pinned to `pyads==3.6.0`. The lab installs the locally
+built wheel.
 
 Run `scripts/develop-pyads` again after editing the integration or replacing
 the wheel/CURRENT file. It refreshes the integration copy and recreates the
@@ -128,7 +128,6 @@ the SSH app exposes Home Assistant's configuration at `/homeassistant`, as in
 the original script. Home Assistant Core sees that same directory as `/config`.
 The generated deployment manifest references the included amd64 wheel through
 `pyads @ file:///config/custom_components/ads_multi/wheels/...#sha256=...`.
-The source manifest remains pinned to `pyads==3.6.0`.
 
 After deployment, restart **Home Assistant Core** from the UI. Core installs
 the wheel when loading the integration, using its own dependency installer;
@@ -139,8 +138,8 @@ errors and the integration's pyads version diagnostic for `3.6.0`.
 
 This deployment is specific to **amd64 HA OS**, with a musl version compatible
 with the wheel's `musllinux_1_2` tag. It does not restart HA automatically.
-Plain `./deploy.sh` restores the normal index-based `pyads==3.6.0` requirement;
-it does not downgrade an already installed library.
+Plain `./deploy.sh` restores the `pyads>=3.4.0` requirement. Home Assistant can
+continue using an installed `pyads` version that satisfies it.
 
 ### Manual installation
 

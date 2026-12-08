@@ -30,7 +30,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
     """Koordinaattori yhdelle Beckhoff PLC:lle."""
 
     # Explicit PLC connection and read configuration are kept together.
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         hass: HomeAssistant,
         plc: pyads.Connection,

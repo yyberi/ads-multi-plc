@@ -232,5 +232,6 @@ def test_connection(
         if plc is not None:
             try:
                 plc.close()
-            except Exception:  # noqa: BLE001 - Cleanup must not hide the probe result.
+            except Exception:
+                # Cleanup must not hide the probe result.
                 _LOGGER.debug("Testiyhteyden sulkeminen epäonnistui", exc_info=True)

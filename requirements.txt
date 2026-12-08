@@ -1,4 +1,4 @@
 colorlog==6.12.0
 homeassistant==2026.3.2
 pyads==3.4.0
-ruff==0.15.12
+ruff==0.17.6

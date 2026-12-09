@@ -4,25 +4,34 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 from homeassistant.components import panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.data_entry_flow import FlowResultType, InvalidData, UnknownFlow
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
 from .const import (
+    CLEAR_ROUTE_PASSWORD,
     CONF_AMS_NET_ID,
     CONF_ASYNC_READ,
     CONF_DEVICE_PROFILES,
+    CONF_ENABLE_ROUTE,
     CONF_IP_ADDRESS,
     CONF_IP_PORT,
     CONF_LIGHT_TEMPLATES,
     CONF_PLC_NAME,
     CONF_PROFILE_TYPE,
+    CONF_ROUTE_HOST,
+    CONF_ROUTE_NAME,
+    CONF_ROUTE_PASSWORD,
+    CONF_ROUTE_USERNAME,
     CONF_VARIABLES,
     DEFAULT_PORT,
     DOMAIN,
@@ -42,7 +51,8 @@ from .light_profiles import (
     validate_light_templates,
 )
 from .managed_entities import managed_rows, registered_ids, variable_platforms
-from .settings import validate_variables
+from .route_settings import route_settings, update_route_settings
+from .settings import async_export_settings_to_yaml, validate_variables
 from .symbols import MAX_PREVIEW_SYMBOLS
 
 if TYPE_CHECKING:
@@ -55,6 +65,7 @@ _PANEL_PATH = "ads-multi-symbol-browser"
 _STATIC_PATH = "/ads_multi/frontend"
 _PREFIX = f"{DOMAIN}/symbol_browser"
 _ENTRY = {vol.Required("entry_id"): str}
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_register_symbol_panel(hass: HomeAssistant) -> None:
@@ -67,13 +78,14 @@ async def async_register_symbol_panel(hass: HomeAssistant) -> None:
         hass,
         webcomponent_name=_PANEL_PATH,
         frontend_url_path=_PANEL_PATH,
-        sidebar_title="Beckhoff ADS Manager",
-        sidebar_icon="mdi:server",
         module_url=f"{_STATIC_PATH}/plc-symbol-browser.js",
         require_admin=True,
+        config_panel_domain=DOMAIN,
     )
     for command in (
         _list_plcs,
+        _add_plc,
+        _remove_plc,
         _configuration,
         _symbols,
         _preview,
@@ -81,6 +93,8 @@ async def async_register_symbol_panel(hass: HomeAssistant) -> None:
         _save_template,
         _save_variable,
         _remove_items,
+        _get_route_settings,
+        _save_route_settings,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -189,6 +203,58 @@ async def _list_plcs(
 
 
 @websocket_api.websocket_command(
+    {vol.Required("type"): f"{_PREFIX}/add_plc", vol.Required("plc"): dict}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _add_plc(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Run the native validation, connection test and entry setup for the panel."""
+    flows = hass.config_entries.flow
+    result = await flows.async_init(DOMAIN, context={"source": SOURCE_USER})
+    if result["type"] == FlowResultType.FORM:
+        flow_id = result["flow_id"]
+        try:
+            result = await flows.async_configure(flow_id, msg["plc"])
+        except InvalidData:
+            connection.send_result(
+                msg["id"], {"errors": {"base": "invalid_connection_fields"}}
+            )
+            return
+        finally:
+            # A failed submission returns a form, but the panel manages its own draft.
+            with suppress(UnknownFlow):
+                flows.async_abort(flow_id)
+
+    if result["type"] == FlowResultType.CREATE_ENTRY:
+        connection.send_result(msg["id"], {"entry_id": result["result"].entry_id})
+    else:
+        errors = result.get("errors") or {"base": result.get("reason", "failed")}
+        connection.send_result(msg["id"], {"errors": errors})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{_PREFIX}/remove_plc", **_ENTRY}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _remove_plc(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Remove the PLC, then save an updated automatic YAML snapshot."""
+    entry = _entry(hass, msg["entry_id"])
+    result = await hass.config_entries.async_remove(entry.entry_id)
+    backup_updated = True
+    try:
+        await async_export_settings_to_yaml(hass)
+    except HomeAssistantError as err:
+        backup_updated = False
+        _LOGGER.warning("Automatic YAML export after PLC removal failed: %s", err)
+    connection.send_result(msg["id"], {**result, "backup_updated": backup_updated})
+
+
+@websocket_api.websocket_command(
     {vol.Required("type"): f"{_PREFIX}/configuration", **_ENTRY}
 )
 @websocket_api.require_admin
@@ -199,6 +265,40 @@ async def _configuration(
     connection.send_result(
         msg["id"], _configuration_payload(hass, _entry(hass, msg["entry_id"]))
     )
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{_PREFIX}/route_settings", **_ENTRY}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _get_route_settings(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    entry = _entry(hass, msg["entry_id"])
+    connection.send_result(msg["id"], route_settings(entry))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{_PREFIX}/save_route_settings",
+        **_ENTRY,
+        vol.Optional(CONF_ENABLE_ROUTE): bool,
+        vol.Optional(CONF_ROUTE_HOST): str,
+        vol.Optional(CONF_ROUTE_NAME): str,
+        vol.Optional(CONF_ROUTE_USERNAME): str,
+        vol.Optional(CONF_ROUTE_PASSWORD): str,
+        vol.Optional(CLEAR_ROUTE_PASSWORD): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _save_route_settings(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    entry = _entry(hass, msg["entry_id"])
+    errors = update_route_settings(hass, entry, msg)
+    connection.send_result(msg["id"], {"errors": errors})
 
 
 @websocket_api.websocket_command(

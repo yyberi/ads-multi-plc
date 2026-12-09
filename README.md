@@ -170,18 +170,23 @@ During initial setup, provide:
 
 After connection test succeeds, the PLC entry is created.
 
-### 2) Configure variables and lights (Options)
+### 2) Open Beckhoff ADS Manager
 
-Open the integration entry and use **Configure** to manage:
-
-- Add/remove variables
-- Add/edit/remove light profiles
-- Edit route configuration
+Go to **Settings → Devices & services → Beckhoff ADS (Multi-PLC)** and use
+**Configure** on the PLC you want to manage. This opens Beckhoff ADS Manager
+on the **Controllers** tab with that PLC highlighted. The header shows the
+integration name and version. Home Assistant can offer the native options form
+when a configuration entry is unavailable.
 
 ### 3) Manage PLCs, entities, and light templates
 
-As a Home Assistant administrator, open **Beckhoff ADS Manager** in the sidebar.
-**Controllers** links to the Home Assistant connection and route settings.
+In **Controllers**, use **Add PLC** to enter the connection and route settings
+in the Manager. It runs the same Home Assistant connection test as the initial setup.
+**Route settings** lets you configure the ADS route and keep, replace, or clear
+its password. **Remove PLC** removes the connection, its settings, entities,
+and templates from Home Assistant and updates the automatic YAML backup. You
+can then use **Add PLC** to set it up again. The ADS route stored on the PLC
+and separately saved YAML exports remain available.
 **Diagnostics** shows connection status, ADS addressing, and subscription counts.
 In **Symbol browser**, choose a PLC, filter by ADS name, and expand structures
 and array elements. Select a scalar symbol to read its value. **Refresh
@@ -209,7 +214,7 @@ uses of the template. YAML backups include both saved lights and templates.
 
 The browser uses the ADS symbols and type information published by the PLC.
 When a path is missing from the tree, you can still enter it manually. The
-native **Configure** forms also support manual paths and searchable symbol lists
+native options forms also support manual paths and searchable symbol lists
 for PLCs with smaller symbol tables.
 
 ## Settings Backup / Restore (YAML)

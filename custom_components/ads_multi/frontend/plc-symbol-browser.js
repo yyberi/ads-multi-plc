@@ -2,9 +2,9 @@ import { strings } from "./strings.js";
 import { SymbolTree } from "./symbol-tree.js";
 import { button, element, field, icon, select, text } from "./ui.js";
 
-const API = "ads_multi/symbol_browser/";
+const DOMAIN = "ads_multi";
+const API = DOMAIN + "/symbol_browser/";
 const HA_SETTINGS = "/config/integrations/integration/ads_multi";
-const HA_ADD_PLC = "/config/integrations/dashboard/add?domain=ads_multi";
 const TABS = ["controllers", "entities", "templates", "symbols", "diagnostics"];
 const ROLES = ["on_off", "brightness", "color_temp"];
 const NUMERIC_TYPES = ["BYTE", "WORD", "DWORD", "INT", "DINT", "REAL", "LREAL"];
@@ -47,13 +47,31 @@ function installLink(label, href, glyph) {
   return element("a", { class: "button-link", href }, icon(glyph), label);
 }
 
+function routeInputs(route = {}) {
+  const enabled = element("input", { type: "checkbox" });
+  enabled.checked = Boolean(route.enable_route_config);
+  return {
+    enable_route_config: enabled,
+    route_username: text(route.route_username, () => {}, { autocomplete: "off" }),
+    route_password: text("", () => {}, { type: "password", autocomplete: "new-password" }),
+    route_name: text(route.route_name, () => {}),
+    route_host: text(route.route_host, () => {}),
+  };
+}
+
+function formValues(inputs) {
+  return Object.fromEntries(Object.entries(inputs).map(([key, input]) => [
+    key, input.type === "checkbox" ? input.checked : input.value,
+  ]));
+}
+
 class AdsMultiManager extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this.tab = "entities";
+    this.tab = "controllers";
     this.plcs = [];
-    this.entryId = "";
+    this.entryId = new URLSearchParams(window.location.search).get("config_entry") || "";
     this.configuration = null;
     this.catalogs = new Map();
     this.catalogRequests = new Map();
@@ -95,16 +113,20 @@ class AdsMultiManager extends HTMLElement {
     this.workspace = element("div", {});
     this.status = element("p", { class: "message", role: "status" });
     this.dialog = element("dialog", { "aria-labelledby": "manager-dialog-title" });
+    const title = element("h1", {}, "Beckhoff ADS (Multi-PLC)");
+    const version = element("p", { class: "integration-version" });
     const stylesheet = element("link", { rel: "stylesheet", href: new URL("./plc-symbol-browser.css", import.meta.url).href });
     this.shadowRoot.replaceChildren(stylesheet, element("main", {},
       element("header", { class: "heading" },
-        button("", () => this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true })),
-          { class: "sidebar-toggle", "aria-label": this.t("toggleSidebar") }, "menu"),
-        element("h1", {}, "Beckhoff ADS Manager"),
-        installLink(this.t("settings"), HA_SETTINGS, "cog-outline")),
+        element("div", {}, title, version),
+        installLink(this.t("backToIntegration"), HA_SETTINGS, "arrow-left")),
       this.nav, this.summary, this.status, this.workspace, this.dialog));
     this.render();
     this.loadPlcs();
+    this._hass.callWS({ type: "manifest/get", integration: DOMAIN }).then((manifest) => {
+      title.textContent = manifest.name;
+      if (manifest.version) version.textContent = this.t("version") + " " + manifest.version;
+    }).catch(() => { version.textContent = this.t("versionUnavailable"); });
     this.watchRegistry();
   }
 
@@ -113,15 +135,17 @@ class AdsMultiManager extends HTMLElement {
     node.dataset.error = String(error);
   }
 
-  async loadPlcs({ keepEditor = false } = {}) {
+  async loadPlcs({ keepEditor = false, requestedEntry = this.entryId } = {}) {
     try {
       this.plcs = await this.call("plcs");
-      const entryId = this.plcs.some(({ id }) => id === this.entryId) ? this.entryId : this.plcs[0]?.id || "";
+      const missing = requestedEntry && !this.plcs.some(({ id }) => id === requestedEntry);
+      const entryId = missing ? "" : requestedEntry || this.plcs[0]?.id || "";
       if (keepEditor && entryId === this.entryId) {
         this.renderSummary();
         return;
       }
       await this.selectPlc(entryId);
+      if (missing) this.tell(this.status, this.t("plcNotFound"), true);
     } catch (error) {
       this.tell(this.status, error.message || this.t("failed"), true);
     }
@@ -170,7 +194,7 @@ class AdsMultiManager extends HTMLElement {
     const toolbar = element("div", { class: "toolbar" }, this.plcSelector());
     this.workspace.replaceChildren(toolbar);
     if (!this.entryId) {
-      this.workspace.append(element("p", { class: "hint" }, this.t("noPlcs")));
+      this.workspace.append(element("p", { class: "hint" }, this.t(this.plcs.length ? "choosePlc" : "noPlcs")));
       return;
     }
     if (this.tab === "symbols") {
@@ -200,19 +224,20 @@ class AdsMultiManager extends HTMLElement {
   }
 
   plcSelector() {
-    const input = select(this.entryId, this.plcs.length
-      ? this.plcs.map(({ id, name }) => [id, name]) : [["", this.t("noPlcs")]],
-    (id) => this.selectPlc(id), this.t("plc"));
+    const choices = this.plcs.map(({ id, name }) => [id, name]);
+    if (!this.entryId) choices.unshift(["", this.t(this.plcs.length ? "choosePlc" : "noPlcs")]);
+    const input = select(this.entryId, choices, (id) => this.selectPlc(id), this.t("plc"));
     input.disabled = Boolean(this.busy);
     return field(this.t("plc"), input);
   }
 
   controllers(diagnostics) {
     const actions = element("div", { class: "actions" },
-      diagnostics ? null : installLink(this.t("addPlc"), HA_ADD_PLC, "plus"),
-      installLink(this.t("settings"), HA_SETTINGS, "cog-outline"),
+      diagnostics ? null : button(this.t("addPlc"), () => this.openAddPlc(), { class: "primary" }, "plus"),
       button(this.t("reload"), () => this.loadPlcs(), {}, "refresh"));
-    if (!diagnostics) actions.append(button(this.t("import"), () => this.openImport(), {}, "upload"));
+    if (!diagnostics) actions.append(
+      button(this.t("export"), () => this.openYaml("export"), {}, "download"),
+      button(this.t("import"), () => this.openYaml("import"), {}, "upload"));
     const cards = this.plcs.map((plc) => {
       const rows = [
         ["ams", plc.ams_net_id], ["ip", plc.ip_address], ["port", plc.ads_port],
@@ -222,18 +247,176 @@ class AdsMultiManager extends HTMLElement {
         ["subscriptionsConfigured", plc.configured_subscriptions], ["subscriptionsActive", plc.active_subscriptions],
         ["subscriptionsFailed", plc.failed_subscriptions], ["discovered", this.catalogs.get(plc.id)?.symbols.length ?? plc.symbol_count],
       );
-      return element("article", { class: "card controller" },
+      return element("article", { class: "card controller", "data-selected": String(!diagnostics && plc.id === this.entryId) },
         element("div", { class: "card-heading" }, element("h2", {}, plc.name), this.connectionStatus(plc)),
         element("dl", {}, rows.map(([key, value]) => [
           element("dt", {}, this.t(key)), element("dd", {}, String(value ?? "—")),
         ])),
-        diagnostics ? null : button(this.t("openEntities"), async () => {
-          this.go("entities");
-          await this.selectPlc(plc.id);
-        }, {}, "view-grid-outline"));
+        diagnostics ? null : element("div", { class: "row-actions" },
+          button(this.t("routeSettings"), () => this.openRouteSettings(plc), {}, "cog-outline"),
+          button(this.t("openEntities"), async () => {
+            this.go("entities");
+            await this.selectPlc(plc.id);
+          }, {}, "view-grid-outline"),
+          button(this.t("removePlc"), () => this.confirmRemovePlc(plc), { class: "danger" }, "delete-outline")));
     });
     return element("section", {}, actions,
       cards.length ? element("div", { class: "controller-grid" }, cards) : element("p", { class: "hint" }, this.t("noPlcs")));
+  }
+
+  confirmRemovePlc(plc) {
+    if (this.busy) return;
+    const status = element("p", { class: "message", role: "status" });
+    const cancel = button(this.t("cancel"), () => this.dialog.close(), { autofocus: true });
+    const confirm = button(this.t("removePlc"), async () => {
+      if (this.busy) return;
+      this.busy = true;
+      confirm.disabled = cancel.disabled = true;
+      this.tell(status, this.t("removingPlc"));
+      try {
+        const { require_restart: restart, backup_updated: backupUpdated } = await this.call("remove_plc", { entry_id: plc.id });
+        this.catalogs.delete(plc.id);
+        this.plcs = this.plcs.filter(({ id }) => id !== plc.id);
+        const selected = this.entryId === plc.id ? this.plcs[0]?.id || "" : this.entryId;
+        const url = new URL(window.location.href);
+        if (url.searchParams.get("config_entry") === plc.id) {
+          if (selected) url.searchParams.set("config_entry", selected);
+          else url.searchParams.delete("config_entry");
+          window.history.replaceState(window.history.state, "", url);
+        }
+        this.busy = false;
+        await this.selectPlc(selected);
+        const message = this.t(restart ? "plcRemovedRestart" : "plcRemoved");
+        const backupNote = backupUpdated === false ? " " + this.t("plcRemovalBackupFailed") : "";
+        this.tell(this.status, message + backupNote, Boolean(restart || backupNote));
+      } catch (error) {
+        this.tell(status, error.message || this.t("failed"), true);
+      } finally {
+        this.busy = false;
+        confirm.disabled = cancel.disabled = false;
+      }
+    }, { class: "primary danger" });
+    this.showDialog(this.t("removePlc"), element("div", {},
+      element("strong", {}, plc.name + " · " + plc.ams_net_id),
+      element("p", { class: "hint" }, this.t("removePlcHelp")),
+      status, element("div", { class: "form-actions" }, cancel, confirm)));
+  }
+
+  routeFields(inputs) {
+    return [
+      element("label", { class: "check-field" }, inputs.enable_route_config, this.t("enableRoute")),
+      field(this.t("routeUsername"), inputs.route_username),
+      field(this.t("routePassword"), inputs.route_password),
+      field(this.t("routeName"), inputs.route_name),
+      field(this.t("routeHost"), inputs.route_host),
+    ];
+  }
+
+  showFormErrors(inputs, status, errors) {
+    const invalid = Object.entries(errors || {});
+    if (!invalid.length) return false;
+    for (const [key] of invalid) inputs[key]?.setAttribute("aria-invalid", "true");
+    inputs[invalid[0][0]]?.focus();
+    this.tell(status, invalid.map(([, message]) => this.t(message)).join(" "), true);
+    return true;
+  }
+
+  openAddPlc() {
+    if (this.addingPlc) return;
+    const status = element("p", { class: "message", role: "status" });
+    const inputs = {
+      plc_name: text("", () => {}, { required: true }),
+      ams_net_id: text("", () => {}, { required: true, placeholder: "192.168.1.100.1.1", autocapitalize: "none", spellcheck: "false" }),
+      ip_address: text("", () => {}, { required: true, placeholder: "192.168.1.100", autocapitalize: "none", spellcheck: "false" }),
+      ip_port: element("input", { type: "number", min: 1, max: 65535, value: 851 }),
+      ...routeInputs(),
+    };
+    const submit = element("button", { type: "submit", class: "primary" }, this.t("addPlc"));
+    const form = element("form", { onsubmit: async (event) => {
+      event.preventDefault();
+      if (this.addingPlc) return;
+      this.addingPlc = true;
+      submit.disabled = true;
+      this.tell(status, this.t("testingConnection"));
+      for (const input of Object.values(inputs)) input.removeAttribute("aria-invalid");
+      try {
+        const plc = formValues(inputs);
+        plc.plc_name = plc.plc_name.trim();
+        plc.ams_net_id = plc.ams_net_id.trim();
+        plc.ip_address = plc.ip_address.trim();
+        if (!plc.ip_port) delete plc.ip_port;
+        const missing = Object.fromEntries(
+          ["plc_name", "ams_net_id", "ip_address"].filter((key) => !plc[key]).map((key) => [key, "requiredConnectionField"]),
+        );
+        if (this.showFormErrors(inputs, status, missing)) return;
+        const result = await this.call("add_plc", { plc });
+        if (this.showFormErrors(inputs, status, result.errors)) return;
+        inputs.route_password.value = "";
+        if (form.isConnected && this.dialog.open) this.dialog.close();
+        await this.loadPlcs({ requestedEntry: result.entry_id });
+        this.tell(this.status, this.t("plcAdded"));
+      } catch (error) {
+        this.tell(status, error.message || this.t("failed"), true);
+      } finally {
+        this.addingPlc = false;
+        submit.disabled = false;
+      }
+    } },
+    element("p", { class: "hint" }, this.t("newPlcHelp")),
+    field(this.t("plcName"), inputs.plc_name),
+    field(this.t("ams"), inputs.ams_net_id),
+    field(this.t("ip"), inputs.ip_address),
+    field(this.t("port"), inputs.ip_port),
+    this.routeFields(inputs),
+    status,
+    element("div", { class: "form-actions" }, button(this.t("cancel"), () => this.dialog.close()), submit));
+    this.showDialog(this.t("addPlc"), form);
+    this.dialog.addEventListener("close", () => { inputs.route_password.value = ""; }, { once: true });
+    inputs.plc_name.focus();
+  }
+
+  async openRouteSettings(plc) {
+    const status = element("p", { class: "message", role: "status" }, this.t("loading"));
+    const body = element("div", {}, element("p", { class: "hint" }, plc.name), status);
+    this.showDialog(this.t("routeSettings"), body);
+    try {
+      const route = await this.call("route_settings", { entry_id: plc.id });
+      if (!body.isConnected || !this.dialog.open) return;
+      this.tell(status);
+      const inputs = {
+        ...routeInputs(route),
+        clear_route_password: element("input", { type: "checkbox" }),
+      };
+      const submit = element("button", { type: "submit", class: "primary" }, this.t("save"));
+      body.append(element("form", { onsubmit: async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        this.tell(status, this.t("saving"));
+        for (const input of Object.values(inputs)) input.removeAttribute("aria-invalid");
+        try {
+          const settings = formValues(inputs);
+          const { errors } = await this.call("save_route_settings", { entry_id: plc.id, ...settings });
+          if (!body.isConnected || !this.dialog.open) return;
+          if (this.showFormErrors(inputs, status, errors)) return;
+          inputs.route_password.value = "";
+          this.dialog.close();
+          this.catalogs.delete(plc.id);
+          await this.loadPlcs();
+          this.tell(this.status, this.t("routeSaved"));
+        } catch (error) {
+          this.tell(status, error.message || this.t("failed"), true);
+        } finally {
+          submit.disabled = false;
+        }
+      } },
+      this.routeFields(inputs),
+      element("p", { class: "hint" }, this.t("keepRoutePassword")),
+      element("label", { class: "check-field" }, inputs.clear_route_password, this.t("clearRoutePassword")),
+      status,
+      element("div", { class: "form-actions" }, button(this.t("cancel"), () => this.dialog.close()), submit)));
+    } catch (error) {
+      this.tell(status, error.message || this.t("failed"), true);
+    }
   }
 
   connectionStatus(plc) {
@@ -352,7 +535,7 @@ class AdsMultiManager extends HTMLElement {
     const actions = element("div", { class: "actions" },
       button(this.t("addEntity"), () => this.chooseEntityType(), { class: "primary" }, "plus"),
       button(this.t("batch"), () => this.openEditor("batch"), {}, "layers-outline"),
-      button(this.t("import"), () => this.openImport(), {}, "upload"),
+      button(this.t("import"), () => this.openYaml("import"), {}, "upload"),
       this.deleteSelected);
     this.entityTable = element("div", {});
     this.updateEntityTable();
@@ -745,33 +928,37 @@ class AdsMultiManager extends HTMLElement {
         }, { class: "primary danger" }))));
   }
 
-  openImport() {
+  openYaml(action) {
+    const importing = action === "import";
     const path = text("", () => {}, { placeholder: "/config/ads_multi_settings.yaml" });
     const overwrite = element("input", { type: "checkbox" });
     const status = element("p", { class: "message", role: "status" });
-    const submit = element("button", { type: "submit", class: "primary" }, this.t("import"));
+    const submit = element("button", { type: "submit", class: "primary" }, this.t(action));
     const form = element("form", { onsubmit: async (event) => {
       event.preventDefault();
       submit.disabled = true;
       this.tell(status, this.t("loading"));
       try {
         const file = path.value.trim();
-        await this._hass.callService("ads_multi", "import_settings", {
-          overwrite_existing: overwrite.checked, ...(file ? { file_path: file } : {}),
+        await this._hass.callService("ads_multi", importing ? "import_settings" : "export_settings", {
+          ...(importing ? { overwrite_existing: overwrite.checked } : {}),
+          ...(file ? { file_path: file } : {}),
         });
-        this.catalogs.clear();
         this.dialog.close();
-        await this.loadPlcs();
-        this.tell(this.status, this.t("imported"));
+        if (importing) {
+          this.catalogs.clear();
+          await this.loadPlcs();
+        }
+        this.tell(this.status, this.t(importing ? "imported" : "exported"));
       } catch (error) {
         this.tell(status, error.message || this.t("failed"), true);
       } finally {
         submit.disabled = false;
       }
     } }, field(this.t("filePath"), path),
-    element("label", { class: "check-field" }, overwrite, this.t("overwrite")),
+    importing ? element("label", { class: "check-field" }, overwrite, this.t("overwrite")) : null,
     status, element("div", { class: "form-actions" }, button(this.t("cancel"), () => this.dialog.close()), submit));
-    this.showDialog(this.t("import"), form);
+    this.showDialog(this.t(action), form);
   }
 }
 

@@ -19,6 +19,7 @@ CONF_ENABLE_ROUTE = "enable_route_config"
 CONF_SENDER_AMS = "sender_ams"
 CONF_ROUTE_USERNAME = "route_username"
 CONF_ROUTE_PASSWORD = "route_password"  # noqa: S105 - Configuration key, not a password.
+CLEAR_ROUTE_PASSWORD = "clear_route_password"  # noqa: S105 - Form field name.
 CONF_ROUTE_NAME = "route_name"
 CONF_ROUTE_HOST = "route_host"
 CONF_ROUTE_PASSWORD_SECRET = "route_password_secret"  # noqa: S105 - Configuration key.

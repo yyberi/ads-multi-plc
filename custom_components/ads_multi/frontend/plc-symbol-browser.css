@@ -26,9 +26,9 @@ ha-icon { --mdc-icon-size: 19px; flex: none; }
   gap: 10px;
 }
 .heading { margin-bottom: 20px; }
-.heading .sidebar-toggle { border-color: transparent; padding-inline: 5px; }
-.sidebar-toggle ha-icon { --mdc-icon-size: 25px; }
 .heading .button-link { margin-inline-start: auto; }
+.integration-version { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+.integration-version:empty { display: none; }
 .manager-tabs {
   display: flex;
   gap: 12px;
@@ -79,6 +79,7 @@ ha-icon { --mdc-icon-size: 19px; flex: none; }
 .editor > h2 { margin-bottom: 14px; }
 .form-actions { justify-content: flex-end; flex-wrap: wrap; margin-top: 12px; }
 .controller-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 13px; }
+.controller[data-selected="true"] { border-color: var(--accent); }
 .controller dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px 12px; font-size: 0.9rem; }
 .controller dt { color: var(--muted); }
 .controller dd { margin: 0; overflow-wrap: anywhere; }

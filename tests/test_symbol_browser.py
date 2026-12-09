@@ -157,8 +157,10 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_stop(force=True)
 
     @staticmethod
-    def update_entry(entry, *, options):
+    def update_entry(entry, *, options, data=None):
         entry.options = options
+        if data is not None:
+            entry.data = data
 
     def send(self, command, *, admin=True, **fields):
         handler, schema = self.hass.data["websocket_api"][
@@ -187,6 +189,8 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_panel_registration_and_api_access(self):
         panel = self.hass.data[DATA_PANELS]["ads-multi-symbol-browser"]
         self.assertTrue(panel.require_admin)
+        self.assertEqual(panel.config_panel_domain, DOMAIN)
+        self.assertIsNone(panel.sidebar_title)
         paths = self.hass.http.async_register_static_paths.await_args.args[0]
         self.assertTrue((Path(paths[0].path) / "plc-symbol-browser.js").is_file())
         with self.assertRaises(Unauthorized):
@@ -198,6 +202,59 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
                 revision="ignored",
                 lights=[{"name": "Light"}],
             )
+
+    async def test_manager_route_settings_keep_replace_and_clear_the_password(self):
+        stored_password = "existing test credential"
+        replacement = " newly entered test credential "
+        self.entry.data.update(
+            route_username="plc-user", route_password=stored_password
+        )
+        self.entry.options = {"light_templates": [], "route_name": "existing"}
+
+        with self.assertRaises(Unauthorized):
+            self.send("route_settings", admin=False)
+        with self.assertRaises(Unauthorized):
+            self.send("save_route_settings", admin=False, route_name="unauthorized")
+        route = await self.send("route_settings")
+        self.assertEqual(route["route_username"], "plc-user")
+        self.assertNotIn("route_password", route)
+        self.assertEqual(route["route_name"], "existing")
+
+        result = await self.send(
+            "save_route_settings",
+            route_username=" changed-user ",
+            route_host=" 192.0.2.20 ",
+            route_password="",
+            enable_route_config=True,
+        )
+        self.assertEqual(result, {"errors": {}})
+        self.assertEqual(self.entry.data["route_password"], stored_password)
+        self.assertEqual(self.entry.data["route_username"], "changed-user")
+        self.assertEqual(self.entry.options["route_host"], "192.0.2.20")
+        self.assertTrue(self.entry.options["enable_route_config"])
+        self.assertIn("light_templates", self.entry.options)
+
+        invalid = await self.send(
+            "save_route_settings", route_password=replacement, clear_route_password=True
+        )
+        self.assertEqual(
+            invalid["errors"], {"clear_route_password": "replace_or_clear_password"}
+        )
+        invalid = await self.send("save_route_settings", route_username="")
+        self.assertEqual(
+            invalid["errors"], {"route_username": "password_without_username"}
+        )
+        self.assertEqual(self.entry.data["route_password"], stored_password)
+
+        result = await self.send("save_route_settings", route_password=replacement)
+        self.assertEqual(result, {"errors": {}})
+        self.assertEqual(self.entry.data["route_password"], replacement)
+        result = await self.send(
+            "save_route_settings", clear_route_password=True, route_username=""
+        )
+        self.assertEqual(result, {"errors": {}})
+        self.assertEqual(self.entry.data["route_password"], "")
+        self.assertEqual(self.entry.data["route_username"], "")
 
     async def test_native_remove_light_preserves_changes_to_templates(self):
         light = {

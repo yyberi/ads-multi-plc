@@ -18,6 +18,7 @@ from homeassistant.helpers.selector import (
 
 from .ads_connection import NUMERIC_BOUNDS, test_connection, validate_numeric_range
 from .const import (
+    CLEAR_ROUTE_PASSWORD,
     CONF_AMS_NET_ID,
     CONF_ASYNC_READ,
     CONF_DEVICE_PROFILES,
@@ -63,13 +64,13 @@ from .helpers import (
     resolve_sender_ams,
 )
 from .light_profiles import LIGHT_POINT_KEYS, LIGHT_RANGES, validate_light_profile
+from .route_settings import route_settings, update_route_settings
 
 if TYPE_CHECKING:
     from homeassistant.data_entry_flow import FlowResult
 
     from .symbols import PlcSymbol
 
-CLEAR_ROUTE_PASSWORD = "clear_route_password"  # noqa: S105 - Form field name.
 ROUTE_PASSWORD_SELECTOR = TextSelector(
     TextSelectorConfig(type=TextSelectorType.PASSWORD)
 )
@@ -296,56 +297,33 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Hallinnoi route-konfiguraatiota."""
         entry = self.config_entry
-        enabled = effective_option(entry, CONF_ENABLE_ROUTE, default=False)
-        route_name = effective_option(entry, CONF_ROUTE_NAME, "")
-        route_host = effective_option(entry, CONF_ROUTE_HOST, "")
-        username = effective_option(entry, CONF_ROUTE_USERNAME, "")
+        settings = route_settings(entry)
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            enabled = user_input.get(CONF_ENABLE_ROUTE, enabled)
-            route_name = user_input.get(CONF_ROUTE_NAME, route_name)
-            route_host = user_input.get(CONF_ROUTE_HOST, route_host).strip()
-            username = user_input.get(CONF_ROUTE_USERNAME, username).strip()
-            new_password = user_input.get(CONF_ROUTE_PASSWORD, "")
-            clear_password = user_input.get(CLEAR_ROUTE_PASSWORD, False)
-            password = (
-                ""
-                if clear_password
-                else (new_password or effective_option(entry, CONF_ROUTE_PASSWORD, ""))
-            )
-            if new_password and clear_password:
-                errors[CLEAR_ROUTE_PASSWORD] = "replace_or_clear_password"
-            elif password and not username:
-                errors[CONF_ROUTE_USERNAME] = "password_without_username"
-            else:
-                options = dict(entry.options)
-                options.pop(CONF_ROUTE_USERNAME, None)
-                options.pop(CONF_ROUTE_PASSWORD, None)
-                self.hass.config_entries.async_update_entry(
-                    entry,
-                    data={
-                        **entry.data,
-                        CONF_ROUTE_USERNAME: username,
-                        CONF_ROUTE_PASSWORD: password,
-                    },
-                    options={
-                        **options,
-                        CONF_ENABLE_ROUTE: enabled,
-                        CONF_ROUTE_NAME: route_name,
-                        CONF_ROUTE_HOST: route_host,
-                    },
-                )
+            errors = update_route_settings(self.hass, entry, user_input)
+            if not errors:
                 return self.async_abort(reason="route_settings_saved")
+            for key in settings:
+                if key in user_input:
+                    settings[key] = user_input[key]
 
         return self.async_show_form(
             step_id="manage_route",
             data_schema=vol.Schema(
                 {
-                    vol.Optional(CONF_ENABLE_ROUTE, default=enabled): bool,
-                    vol.Optional(CONF_ROUTE_NAME, default=route_name): str,
-                    vol.Optional(CONF_ROUTE_HOST, default=route_host): str,
-                    vol.Optional(CONF_ROUTE_USERNAME, default=username): str,
+                    vol.Optional(
+                        CONF_ENABLE_ROUTE, default=settings[CONF_ENABLE_ROUTE]
+                    ): bool,
+                    vol.Optional(
+                        CONF_ROUTE_NAME, default=settings[CONF_ROUTE_NAME]
+                    ): str,
+                    vol.Optional(
+                        CONF_ROUTE_HOST, default=settings[CONF_ROUTE_HOST]
+                    ): str,
+                    vol.Optional(
+                        CONF_ROUTE_USERNAME, default=settings[CONF_ROUTE_USERNAME]
+                    ): str,
                     vol.Optional(CONF_ROUTE_PASSWORD): ROUTE_PASSWORD_SELECTOR,
                     vol.Optional(CLEAR_ROUTE_PASSWORD, default=False): bool,
                 }

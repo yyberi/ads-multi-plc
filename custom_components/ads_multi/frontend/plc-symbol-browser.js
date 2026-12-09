@@ -1,0 +1,778 @@
+import { strings } from "./strings.js";
+import { SymbolTree } from "./symbol-tree.js";
+import { button, element, field, icon, select, text } from "./ui.js";
+
+const API = "ads_multi/symbol_browser/";
+const HA_SETTINGS = "/config/integrations/integration/ads_multi";
+const HA_ADD_PLC = "/config/integrations/dashboard/add?domain=ads_multi";
+const TABS = ["controllers", "entities", "templates", "symbols", "diagnostics"];
+const ROLES = ["on_off", "brightness", "color_temp"];
+const NUMERIC_TYPES = ["BYTE", "WORD", "DWORD", "INT", "DINT", "REAL", "LREAL"];
+const VARIABLE_TYPES = ["BOOL", ...NUMERIC_TYPES, "STRING", "TIME"];
+const RANGES = { brightness: [0, 100], color_temp: [2700, 6500] };
+const MAX_BATCH = 100;
+const ENTITY_PAGE_SIZE = 12;
+const EXAMPLE_MAPPING = {
+  on_off: { name: "bCmdOn", type: "BOOL", feedback: { name: "bStateOn", type: "BOOL" } },
+  brightness: {
+    name: "nCmdLevel", type: "BYTE", min: 0, max: 100,
+    feedback: { name: "nStateLevel", type: "BYTE" },
+  },
+};
+
+function fullPath(base, name) {
+  return base + (name.startsWith("[") ? "" : ".") + name;
+}
+
+function resolveMapping(mapping, base) {
+  return Object.fromEntries(Object.entries(mapping).map(([role, point]) => [
+    role,
+    {
+      ...point, name: fullPath(base, point.name),
+      ...(point.feedback ? { feedback: { ...point.feedback, name: fullPath(base, point.feedback.name) } } : {}),
+    },
+  ]));
+}
+
+function makeEditor(mode, profile = {}) {
+  const mapping = Object.fromEntries(ROLES.filter((key) => profile[key]).map((key) => [key, profile[key]]));
+  return { mode, id: profile.id, name: profile.name || "", base: "", template: "", mapping: structuredClone(mapping), items: [] };
+}
+
+function checkType(role, type) {
+  return role === "on_off" ? type === "BOOL" : NUMERIC_TYPES.includes(type);
+}
+
+function installLink(label, href, glyph) {
+  return element("a", { class: "button-link", href }, icon(glyph), label);
+}
+
+class AdsMultiManager extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.tab = "entities";
+    this.plcs = [];
+    this.entryId = "";
+    this.configuration = null;
+    this.catalogs = new Map();
+    this.catalogRequests = new Map();
+    this.values = new Map();
+    this.selected = new Map();
+    this.entityQuery = "";
+    this.page = 0;
+    this.revision = 0;
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (this.isConnected && !this.ready) this.start();
+    this.updateAvailability();
+  }
+
+  connectedCallback() {
+    if (this._hass && !this.ready) this.start();
+    else if (this.ready) this.watchRegistry();
+  }
+
+  disconnectedCallback() {
+    this.registrySubscription?.then((unsubscribe) => unsubscribe()).catch(() => {});
+    this.registrySubscription = null;
+    clearTimeout(this.registryRefresh);
+  }
+
+  t = (key) => strings[this.language]?.[key] || strings.en[key] || key;
+
+  call(command, fields = {}) {
+    return this._hass.callWS({ type: API + command, ...fields });
+  }
+
+  start() {
+    this.ready = true;
+    this.language = (this._hass.locale?.language || this._hass.language || "en").split("-")[0];
+    this.nav = element("nav", { class: "manager-tabs", "aria-label": this.t("sections") });
+    this.summary = element("div", { class: "summary" });
+    this.workspace = element("div", {});
+    this.status = element("p", { class: "message", role: "status" });
+    this.dialog = element("dialog", { "aria-labelledby": "manager-dialog-title" });
+    const stylesheet = element("link", { rel: "stylesheet", href: new URL("./plc-symbol-browser.css", import.meta.url).href });
+    this.shadowRoot.replaceChildren(stylesheet, element("main", {},
+      element("header", { class: "heading" },
+        button("", () => this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true })),
+          { class: "sidebar-toggle", "aria-label": this.t("toggleSidebar") }, "menu"),
+        element("h1", {}, "Beckhoff ADS Manager"),
+        installLink(this.t("settings"), HA_SETTINGS, "cog-outline")),
+      this.nav, this.summary, this.status, this.workspace, this.dialog));
+    this.render();
+    this.loadPlcs();
+    this.watchRegistry();
+  }
+
+  tell(node, text = "", error = false) {
+    node.textContent = text;
+    node.dataset.error = String(error);
+  }
+
+  async loadPlcs({ keepEditor = false } = {}) {
+    try {
+      this.plcs = await this.call("plcs");
+      const entryId = this.plcs.some(({ id }) => id === this.entryId) ? this.entryId : this.plcs[0]?.id || "";
+      if (keepEditor && entryId === this.entryId) {
+        this.renderSummary();
+        return;
+      }
+      await this.selectPlc(entryId);
+    } catch (error) {
+      this.tell(this.status, error.message || this.t("failed"), true);
+    }
+  }
+
+  async selectPlc(id) {
+    const revision = ++this.revision;
+    this.entryId = id;
+    this.configuration = null;
+    this.editor = null;
+    this.searchTree = null;
+    this.symbolStatus = null;
+    this.page = 0;
+    this.selected.clear();
+    this.values.clear();
+    if (this.dialog.open) this.dialog.close();
+    this.tell(this.status);
+    this.render();
+    if (!id) return;
+    try {
+      const configuration = await this.call("configuration", { entry_id: id });
+      if (revision !== this.revision) return;
+      this.configuration = configuration;
+      if (this.tab !== "symbols") this.render();
+    } catch (error) {
+      if (revision === this.revision) this.tell(this.status, error.message || this.t("failed"), true);
+    }
+  }
+
+  go(tab) {
+    this.tab = tab;
+    this.editor = null;
+    this.tell(this.status);
+    this.render();
+  }
+
+  render() {
+    this.availability = [];
+    this.nav.replaceChildren(...TABS.map((tab) => button(this.t(tab === "symbols" ? "symbolBrowser" : tab), () => this.go(tab),
+      { "aria-current": tab === this.tab ? "page" : undefined, disabled: this.busy })));
+    this.renderSummary();
+    if (this.tab === "controllers" || this.tab === "diagnostics") {
+      this.workspace.replaceChildren(this.controllers(this.tab === "diagnostics"));
+      return;
+    }
+    const toolbar = element("div", { class: "toolbar" }, this.plcSelector());
+    this.workspace.replaceChildren(toolbar);
+    if (!this.entryId) {
+      this.workspace.append(element("p", { class: "hint" }, this.t("noPlcs")));
+      return;
+    }
+    if (this.tab === "symbols") {
+      this.workspace.append(this.symbolBrowser());
+      return;
+    }
+    if (!this.configuration) {
+      this.workspace.append(element("p", { class: "hint" }, this.t("loading")));
+      return;
+    }
+    this.workspace.append(this.editor ? this.renderEditor() : this.tab === "templates" ? this.renderTemplates() : this.renderEntities(toolbar));
+  }
+
+  renderSummary() {
+    const online = this.plcs.filter((plc) => plc.online).length;
+    const entityCount = this.plcs.reduce((sum, plc) => sum + plc.entity_count, 0);
+    const discovered = this.plcs.map((plc) => this.catalogs.get(plc.id)?.symbols.length ?? plc.symbol_count)
+      .filter((count) => count != null);
+    const stats = [
+      [this.t("plcConnections"), online + " / " + this.plcs.length, "server-network", true],
+      [this.t("entities"), entityCount, "view-grid-outline", false],
+      [this.t("discovered"), discovered.length ? discovered.reduce((sum, count) => sum + count, 0) : "—", "file-tree-outline", false],
+    ];
+    this.summary.replaceChildren(...stats.map(([label, value, glyph, connection]) => element("div", { class: "stat" },
+      element("span", { class: "stat-label" }, icon(glyph), label),
+      element("strong", { class: connection && online ? "positive" : "" }, String(value)))));
+  }
+
+  plcSelector() {
+    const input = select(this.entryId, this.plcs.length
+      ? this.plcs.map(({ id, name }) => [id, name]) : [["", this.t("noPlcs")]],
+    (id) => this.selectPlc(id), this.t("plc"));
+    input.disabled = Boolean(this.busy);
+    return field(this.t("plc"), input);
+  }
+
+  controllers(diagnostics) {
+    const actions = element("div", { class: "actions" },
+      diagnostics ? null : installLink(this.t("addPlc"), HA_ADD_PLC, "plus"),
+      installLink(this.t("settings"), HA_SETTINGS, "cog-outline"),
+      button(this.t("reload"), () => this.loadPlcs(), {}, "refresh"));
+    if (!diagnostics) actions.append(button(this.t("import"), () => this.openImport(), {}, "upload"));
+    const cards = this.plcs.map((plc) => {
+      const rows = [
+        ["ams", plc.ams_net_id], ["ip", plc.ip_address], ["port", plc.ads_port],
+      ];
+      if (diagnostics) rows.push(
+        ["localIp", plc.current_ip_address], ["pyads", plc.pyads_version],
+        ["subscriptionsConfigured", plc.configured_subscriptions], ["subscriptionsActive", plc.active_subscriptions],
+        ["subscriptionsFailed", plc.failed_subscriptions], ["discovered", this.catalogs.get(plc.id)?.symbols.length ?? plc.symbol_count],
+      );
+      return element("article", { class: "card controller" },
+        element("div", { class: "card-heading" }, element("h2", {}, plc.name), this.connectionStatus(plc)),
+        element("dl", {}, rows.map(([key, value]) => [
+          element("dt", {}, this.t(key)), element("dd", {}, String(value ?? "—")),
+        ])),
+        diagnostics ? null : button(this.t("openEntities"), async () => {
+          this.go("entities");
+          await this.selectPlc(plc.id);
+        }, {}, "view-grid-outline"));
+    });
+    return element("section", {}, actions,
+      cards.length ? element("div", { class: "controller-grid" }, cards) : element("p", { class: "hint" }, this.t("noPlcs")));
+  }
+
+  connectionStatus(plc) {
+    return element("span", { class: "status", "data-connected": String(plc.online) },
+      this.t(plc.online ? "connected" : plc.loaded ? "unavailable" : "notLoaded"));
+  }
+
+  async requestSymbols({ refresh = false } = {}) {
+    const id = this.entryId;
+    if (!refresh && this.catalogs.has(id)) return this.catalogs.get(id);
+    if (this.catalogRequests.has(id)) return this.catalogRequests.get(id);
+    const request = this.call("symbols", { entry_id: id, refresh }).then((catalog) => {
+      this.catalogs.set(id, catalog);
+      if (id === this.entryId) this.renderSummary();
+      return catalog;
+    }).finally(() => this.catalogRequests.delete(id));
+    this.catalogRequests.set(id, request);
+    return request;
+  }
+
+  symbolBrowser() {
+    if (!this.searchTree) {
+      this.searchTree = new SymbolTree({
+        t: this.t, values: this.values, showValues: true,
+        onPick: (node) => this.preview([node.path]),
+        onUse: (node) => { this.go("entities"); this.openEditor("light", {}, node.path); },
+      });
+    }
+    const tree = this.searchTree;
+    this.symbolStatus = element("p", { class: "message", role: "status" });
+    const status = this.symbolStatus;
+    const preview = button(this.t("readValues"), () => this.preview(tree.visibleScalars), {}, "eye-outline");
+    const refresh = button(this.t("refresh"), () => refreshSymbols(true), {}, "refresh");
+    const refreshSymbols = async (force = false) => {
+      refresh.disabled = true;
+      preview.disabled = true;
+      this.tell(status, this.t("loading"));
+      try {
+        const catalog = await this.requestSymbols({ refresh: force });
+        if (this.searchTree !== tree) return;
+        this.values.clear();
+        tree.setCatalog(catalog.symbols);
+        this.tell(status, !catalog.symbols.length ? this.t("empty") : catalog.limited ? this.t("limited") : "");
+      } catch (error) {
+        if (this.searchTree === tree) this.tell(status, error.message || this.t("failed"), true);
+      } finally {
+        refresh.disabled = false;
+        preview.disabled = false;
+      }
+    };
+    void refreshSymbols();
+    return element("section", { class: "card browser" },
+      element("div", { class: "card-heading" }, element("h2", {}, this.t("symbols")), refresh),
+      status, tree.body, element("div", { class: "form-actions" }, preview));
+  }
+
+  async preview(names) {
+    const id = this.entryId;
+    const revision = this.revision;
+    if (!names.length) return;
+    try {
+      const visible = names.slice(0, 12);
+      const values = await this.call("preview", { entry_id: id, names: visible });
+      if (revision !== this.revision) return;
+      for (const name of visible) this.values.set(name, values[name] ?? null);
+      this.searchTree?.render();
+    } catch (error) {
+      if (revision === this.revision && this.symbolStatus) this.tell(this.symbolStatus, error.message || this.t("failed"), true);
+    }
+  }
+
+  showDialog(title, body) {
+    if (this.dialog.open) this.dialog.close();
+    this.dialog.replaceChildren(
+      element("div", { class: "card-heading" }, element("h2", { id: "manager-dialog-title" }, title),
+        button(this.t("close"), () => this.dialog.close(), { class: "small" }, "close")), body);
+    this.dialog.showModal();
+  }
+
+  pickSymbol({ input, accepts, scope = "", relative = false, choosePath = false, onPick }) {
+    const status = element("p", { class: "message", role: "status" });
+    const tree = new SymbolTree({
+      t: this.t, choosePath,
+      accepts: (symbol) => accepts(symbol) && (!scope || symbol.name.startsWith(scope + ".") || symbol.name.startsWith(scope + "[")),
+      onPick: (node) => {
+        if (input) {
+          input.value = relative
+            ? scope ? node.path.slice(scope.length).replace(/^\./, "") : node.label
+            : node.path;
+          input.dispatchEvent(new Event("input"));
+        }
+        this.dialog.close();
+        onPick?.(node);
+      },
+    });
+    const body = element("div", {},
+      element("p", { class: "hint" }, this.plcs.find(({ id }) => id === this.entryId)?.name || ""),
+      status, tree.body);
+    this.showDialog(this.t(choosePath ? "chooseStructure" : "selectSymbol"), body);
+    tree.search.focus();
+    this.tell(status, this.t("loading"));
+    this.requestSymbols().then((catalog) => {
+      tree.setCatalog(catalog.symbols);
+      this.tell(status, !catalog.symbols.length ? this.t("empty") : catalog.limited ? this.t("limited") : "");
+    }).catch((error) => this.tell(status, error.message || this.t("failed"), true));
+  }
+
+  renderEntities(toolbar) {
+    const search = text(this.entityQuery, (value) => {
+      this.entityQuery = value;
+      this.page = 0;
+      this.updateEntityTable();
+    }, { type: "search", placeholder: this.t("entitySearch"), "aria-label": this.t("entitySearch") });
+    toolbar.append(field(this.t("findEntities"), search));
+    this.deleteSelected = button(this.t("deleteSelected"), () => this.confirmRemove([...this.selected.values()]), { disabled: true }, "delete-outline");
+    const actions = element("div", { class: "actions" },
+      button(this.t("addEntity"), () => this.chooseEntityType(), { class: "primary" }, "plus"),
+      button(this.t("batch"), () => this.openEditor("batch"), {}, "layers-outline"),
+      button(this.t("import"), () => this.openImport(), {}, "upload"),
+      this.deleteSelected);
+    this.entityTable = element("div", {});
+    this.updateEntityTable();
+    return element("section", {}, actions, this.entityTable);
+  }
+
+  updateEntityTable() {
+    this.availability = [];
+    const query = this.entityQuery.trim().toLocaleLowerCase();
+    const filtered = this.configuration.entities.filter((row) =>
+      [row.name, row.path, ...(row.entity_ids || [])].some((value) => value.toLocaleLowerCase().includes(query)));
+    this.page = Math.min(this.page, Math.max(0, Math.ceil(filtered.length / ENTITY_PAGE_SIZE) - 1));
+    const offset = this.page * ENTITY_PAGE_SIZE;
+    const visible = filtered.slice(offset, offset + ENTITY_PAGE_SIZE);
+    const keys = visible.map((row) => [JSON.stringify([row.kind, row.id]), row]);
+    const toggleAll = element("input", { type: "checkbox", "aria-label": this.t("selectPage"), onchange: () => {
+      for (const [key, row] of keys) {
+        if (toggleAll.checked && this.selected.size < MAX_BATCH) this.selected.set(key, row);
+        else if (!toggleAll.checked) this.selected.delete(key);
+      }
+      this.updateEntityTable();
+    } });
+    toggleAll.checked = keys.length > 0 && keys.every(([key]) => this.selected.has(key));
+    toggleAll.indeterminate = !toggleAll.checked && keys.some(([key]) => this.selected.has(key));
+    const columns = [toggleAll, this.t("entityName"), this.t("type"), this.t("plcIndex"), "ADS", this.t("actions")];
+    const rows = keys.map(([key, row]) => this.entityRow(row, key));
+    const table = element("table", { class: "inventory" },
+      element("thead", {}, element("tr", {}, columns.map((col) => element("th", { scope: "col" }, col)))),
+      element("tbody", {}, rows));
+    this.entityTable.replaceChildren(
+      rows.length ? element("div", { class: "table-wrap" }, table) : element("p", { class: "hint" }, this.t(query ? "noMatches" : "noEntities")),
+      visible.length ? element("div", { class: "pagination" },
+        element("span", {}, String(offset + 1) + "–" + (offset + visible.length) + " / " + filtered.length),
+        button(this.t("previous"), () => { this.page -= 1; this.updateEntityTable(); }, { disabled: this.page === 0 }, "chevron-left"),
+        button(this.t("next"), () => { this.page += 1; this.updateEntityTable(); }, { disabled: offset + visible.length >= filtered.length }, "chevron-right")) : null);
+    this.deleteSelected.disabled = !this.selected.size || this.busy;
+    this.updateAvailability();
+  }
+
+  entityRow(row, key) {
+    const check = element("input", { type: "checkbox", "aria-label": this.t("select") + " " + row.name, onchange: () => {
+      if (check.checked && this.selected.size < MAX_BATCH) this.selected.set(key, row);
+      else this.selected.delete(key);
+      this.updateEntityTable();
+    } });
+    check.checked = this.selected.has(key);
+    check.disabled = !check.checked && this.selected.size >= MAX_BATCH;
+    const status = element("span", { class: "status" });
+    this.availability.push([status, row]);
+    const platforms = row.platforms.map((type) => this.t(type)).join(" · ") || "—";
+    const index = [...row.path.matchAll(/\[(-?\d+(?:\s*,\s*-?\d+)*)\]/g)].at(-1)?.[1] || "—";
+    return element("tr", {},
+      element("td", {}, check),
+      element("td", {}, element("strong", {}, row.name), element("small", { class: "path" }, row.path)),
+      element("td", {}, platforms), element("td", {}, index), element("td", {}, status),
+      element("td", {}, element("div", { class: "row-actions" },
+        button(this.t("edit"), () => this.openEditor(row.kind, row.kind === "light"
+          ? this.configuration.lights.find(({ id }) => id === row.id)
+          : this.configuration.variables.find(({ name }) => name === row.id)), { class: "small" }),
+        button(this.t("delete"), () => this.confirmRemove([row]), { class: "small danger" }))));
+  }
+
+  updateAvailability() {
+    for (const [node, row] of this.availability || []) {
+      const available = this._hass.states ? row.entity_ids.some((id) => {
+        const state = this._hass.states[id]?.state;
+        return state && state !== "unavailable" && state !== "unknown";
+      }) : row.available;
+      node.dataset.connected = String(available);
+      node.textContent = row.entity_ids.length ? this.t(available ? "connected" : "unavailable") : "—";
+    }
+  }
+
+  watchRegistry() {
+    if (this.registrySubscription || !this._hass.connection?.subscribeEvents) return;
+    this.registrySubscription = this._hass.connection.subscribeEvents(() => {
+      clearTimeout(this.registryRefresh);
+      this.registryRefresh = setTimeout(() => this.refreshRegistryRows(), 200);
+    }, "entity_registry_updated");
+    this.registrySubscription.catch(() => { this.registrySubscription = null; });
+  }
+
+  async refreshRegistryRows() {
+    if (!this.isConnected || !this.configuration || this.tab !== "entities" || this.editor || this.busy) return;
+    const revision = this.revision;
+    try {
+      const current = await this.call("configuration", { entry_id: this.entryId });
+      if (revision !== this.revision || this.tab !== "entities" || this.editor || this.busy) return;
+      this.configuration = current;
+      this.updateEntityTable();
+    } catch (error) {
+      if (revision === this.revision) this.tell(this.status, error.message || this.t("failed"), true);
+    }
+  }
+
+  renderTemplates() {
+    const templateList = this.configuration.templates;
+    return element("section", {},
+      element("div", { class: "actions" }, button(this.t("newTemplate"), () => this.openEditor("template"), { class: "primary" }, "plus")),
+      templateList.length ? element("ul", { class: "template-list" }, templateList.map((template) => element("li", {},
+        element("div", {}, element("strong", {}, template.name),
+          element("small", { class: "path" }, Object.values(template.mapping).map((field) => field.name).join(" · "))),
+        button(this.t("edit"), () => this.openEditor("template", template), { class: "small" }),
+        button(this.t("delete"), () => this.confirmRemove([{ kind: "template", id: template.name, name: template.name }]), { class: "small danger" }))))
+        : element("p", { class: "hint" }, this.t("noTemplates")));
+  }
+
+  chooseEntityType() {
+    this.showDialog(this.t("addEntity"), element("div", { class: "actions" },
+      button(this.t("light"), () => { this.dialog.close(); this.openEditor("light"); }, { class: "primary" }, "lightbulb-outline"),
+      button(this.t("variable"), () => { this.dialog.close(); this.openEditor("variable"); }, {}, "variable")));
+  }
+
+  openEditor(mode, profile = {}, base = "") {
+    this.editor = { ...makeEditor(mode, profile), base };
+    if (mode === "template") {
+      this.editor.original = profile.name;
+      this.editor.mapping = structuredClone(profile.mapping || {});
+    }
+    if (mode === "variable") {
+      this.editor.original = profile.name;
+      const { name = "", type = "BOOL", friendly_name, unit, device_class, writable, async_read } = profile;
+      this.editor.variable = { name, type, friendly_name, unit, device_class, writable, async_read };
+    }
+    this.tell(this.status);
+    this.render();
+  }
+
+  renderEditor() {
+    const mode = this.editor.mode;
+    const title = { light: "light", variable: "variable", template: "template", batch: "batch" }[mode];
+    const form = element("form", { onsubmit: (event) => { event.preventDefault(); this.save(); } });
+    if (mode === "light") this.renderLight(form);
+    if (mode === "variable") this.renderVariable(form);
+    if (mode === "template") this.renderTemplate(form);
+    if (mode === "batch") this.renderBatch(form);
+    form.append(element("div", { class: "form-actions" },
+      button(this.t("cancel"), () => { this.editor = null; this.render(); }, { disabled: this.busy }),
+      element("button", { type: "submit", class: "primary", disabled: this.busy || (mode === "batch" && !this.editor.items.length) },
+        this.t(mode === "batch" ? "createLights" : "save"))));
+    return element("section", { class: "card editor" }, element("h2", {}, this.t(title)), form);
+  }
+
+  templateSelect(value, onChange) {
+    return field(this.t("template"), select(value, [
+      ["", this.t("selectTemplate")], ...this.configuration.templates.map(({ name }) => [name, name]),
+    ], onChange, this.t("template")));
+  }
+
+  template(name) {
+    return this.configuration.templates.find((item) => item.name === name);
+  }
+
+  withPicker(label, input, options, enabled = true) {
+    return element("div", { class: "input-picker" }, field(label, input),
+      enabled ? button(this.t("browse"), () => this.pickSymbol({
+        input, ...options, scope: options.scope?.(),
+      }), { class: "small", "aria-label": this.t("browse") + " " + label }, "file-search-outline") : null);
+  }
+
+  structureField(label, onChange) {
+    return this.withPicker(label, text(this.editor.base, onChange, { placeholder: "GVL_HA.Lights[1]" }),
+      { choosePath: true, onPick: () => this.render() });
+  }
+
+  renderLight(form) {
+    const editor = this.editor;
+    form.append(field(this.t("lightName"), text(editor.name, (name) => { editor.name = name; }, { required: true })));
+    if (this.configuration.templates.length) {
+      const fill = button(this.t("fill"), () => {
+        const template = this.template(editor.template);
+        if (!template || !editor.base.trim()) return;
+        editor.mapping = resolveMapping(template.mapping, editor.base.trim());
+        this.render();
+      }, { disabled: !editor.base.trim() || !editor.template });
+      form.append(element("div", { class: "template-fill" }, this.templateSelect(editor.template, (name) => {
+        editor.template = name;
+        fill.disabled = !editor.base.trim() || !name;
+      }), this.structureField(this.t("basePath"), (base) => {
+        editor.base = base;
+        fill.disabled = !base.trim() || !editor.template;
+      }), fill));
+    }
+    form.append(this.mappingFields(editor.mapping));
+  }
+
+  renderVariable(form) {
+    const { variable, original } = this.editor;
+    const type = select(variable.type, VARIABLE_TYPES.map((kind) => [kind, kind]), (kind) => { variable.type = kind; }, this.t("type"));
+    const symbol = text(variable.name, (name) => { variable.name = name; }, { required: true, readonly: Boolean(original) });
+    const writable = element("input", { type: "checkbox", onchange: (event) => { variable.writable = event.target.checked; } });
+    const asyncRead = element("input", { type: "checkbox", onchange: (event) => { variable.async_read = event.target.checked; } });
+    writable.checked = Boolean(variable.writable);
+    asyncRead.checked = Boolean(variable.async_read);
+    form.append(this.withPicker(this.t("path"), symbol, {
+      accepts: (item) => VARIABLE_TYPES.includes(item.supported_type),
+      onPick: ({ symbol }) => { variable.type = symbol.supported_type; type.value = variable.type; },
+    }, !original),
+    field(this.t("type"), type),
+    field(this.t("entityName"), text(variable.friendly_name, (name) => { variable.friendly_name = name; })),
+    element("div", { class: "two-fields" },
+      field(this.t("unit"), text(variable.unit, (unit) => { variable.unit = unit; })),
+      field(this.t("deviceClass"), text(variable.device_class, (value) => { variable.device_class = value; }))),
+    element("label", { class: "check-field" }, writable, this.t("writable")),
+    element("label", { class: "check-field" }, asyncRead, this.t("asyncRead")));
+  }
+
+  renderTemplate(form) {
+    const editor = this.editor;
+    form.append(field(this.t("templateName"), text(editor.name, (name) => { editor.name = name; }, { required: true })),
+      this.structureField(this.t("samplePath"), (base) => { editor.base = base; }),
+      element("p", { class: "hint" }, this.t("relativeHelp")),
+      button(this.t("example"), () => {
+        editor.mapping = structuredClone(EXAMPLE_MAPPING);
+        this.render();
+      }, { disabled: ROLES.some((role) => editor.mapping[role]?.name || editor.mapping[role]?.feedback?.name) }),
+      this.mappingFields(editor.mapping, { relative: true }));
+  }
+
+  addBatchPath(path) {
+    const editor = this.editor;
+    if (!path || editor.items.some((item) => item.path === path)) return;
+    if (editor.items.length >= MAX_BATCH) {
+      this.tell(this.status, this.t("batchLimit"), true);
+      return;
+    }
+    const suffix = path.match(/\[([^\]]+)\]$/)?.[1] || path.split(".").at(-1);
+    editor.items.push({ path, name: this.t("light") + " " + suffix });
+  }
+
+  renderBatch(form) {
+    const editor = this.editor;
+    const template = this.template(editor.template);
+    form.append(this.templateSelect(editor.template, (name) => { editor.template = name; this.render(); }),
+      element("p", { class: "hint" }, this.t("batchHelp")));
+    const path = text(editor.base, (value) => { editor.base = value; }, { placeholder: "GVL_HA.Lights[1]", "aria-label": this.t("basePath") });
+    form.append(element("div", { class: "inline" }, path,
+      button(this.t("browse"), () => this.pickSymbol({
+        choosePath: true,
+        onPick: (node) => {
+          const elements = [...node.children.values()].filter((child) =>
+            child.label.startsWith("[") && (child.children.size || !child.symbol?.supported_type));
+          for (const item of elements.length ? elements : [node]) this.addBatchPath(item.path);
+          this.render();
+        },
+      }), {}, "file-search-outline"),
+      button(this.t("add"), () => {
+        this.addBatchPath(path.value.trim());
+        editor.base = "";
+        this.render();
+      })));
+    for (const item of editor.items) {
+      const row = element("div", { class: "batch-row" }, element("strong", {}, item.path),
+        button(this.t("remove"), () => {
+          editor.items = editor.items.filter((draft) => draft !== item);
+          this.render();
+        }, { class: "small" }, "close"),
+        field(this.t("lightName"), text(item.name, (name) => { item.name = name; }, { required: true })));
+      if (item.override) {
+        row.append(this.mappingFields(item.override), button(this.t("resetMapping"), () => {
+          delete item.override;
+          this.render();
+        }));
+      } else if (template) {
+        row.append(button(this.t("override"), () => {
+          item.override = resolveMapping(template.mapping, item.path);
+          this.render();
+        }));
+      }
+      form.append(row);
+    }
+  }
+
+  mappingFields(mapping, { relative = false } = {}) {
+    const group = element("fieldset", {}, element("legend", {}, this.t("mapping")));
+    for (const role of ROLES) {
+      const point = mapping[role] ||= {};
+      const feedback = point.feedback ||= {};
+      const section = element("div", { class: "mapping-role" }, element("h3", {}, this.t(role)));
+      for (const [signal, key] of [[point, "command"], [feedback, "feedback"]]) {
+        const kinds = role === "on_off" ? ["BOOL"] : NUMERIC_TYPES;
+        const type = select(signal.type || (role === "on_off" ? "BOOL" : point.type || "INT"),
+          kinds.map((kind) => [kind, kind]), (kind) => { signal.type = kind; }, this.t(key) + " " + this.t("type"));
+        const input = text(signal.name, (name) => {
+          signal.name = name;
+          const path = relative && this.editor.base ? fullPath(this.editor.base.trim(), name) : name;
+          const symbol = this.catalogs.get(this.entryId)?.symbols.find((item) => item.name === path);
+          if (checkType(role, symbol?.supported_type)) {
+            signal.type = symbol.supported_type;
+            type.value = signal.type;
+          }
+        }, { placeholder: this.t(key === "command" ? "path" : "sameAsCommand") });
+        const picker = this.withPicker(this.t(key), input, {
+          relative, scope: () => relative ? this.editor.base.trim() : "",
+          accepts: (symbol) => checkType(role, symbol.supported_type),
+          onPick: ({ symbol }) => { signal.type = symbol.supported_type; type.value = signal.type; },
+        });
+        section.append(element("div", { class: "signal" }, picker, field(this.t("type"), type)));
+      }
+      if (RANGES[role]) {
+        for (const [index, bound] of ["min", "max"].entries()) {
+          const input = element("input", { type: "number", step: "any", oninput: (event) => { point[bound] = event.target.value; } });
+          input.value = point[bound] ?? RANGES[role][index];
+          section.append(field(this.t(bound), input));
+        }
+      }
+      group.append(section);
+    }
+    return group;
+  }
+
+  cleanMapping(mapping, override = false) {
+    const result = {};
+    for (const role of ROLES) {
+      const point = mapping[role];
+      const name = point?.name?.trim();
+      const feedback = point?.feedback?.name?.trim();
+      if (!name) {
+        if (feedback || role === "on_off") throw new Error(this.t("missingCommand") + " " + this.t(role));
+        if (override) result[role] = null;
+        continue;
+      }
+      const type = point.type || (role === "on_off" ? "BOOL" : "INT");
+      result[role] = { name, type };
+      if (feedback) result[role].feedback = { name: feedback, type: point.feedback.type || type };
+      if (RANGES[role]) {
+        const [low, high] = RANGES[role];
+        result[role].min = point.min === "" ? low : point.min ?? low;
+        result[role].max = point.max === "" ? high : point.max ?? high;
+      }
+    }
+    return result;
+  }
+
+  async mutate(command, fields) {
+    if (this.busy || !this.configuration) return;
+    this.busy = true;
+    this.tell(this.status, this.t("saving"));
+    this.render();
+    try {
+      this.configuration = await this.call(command, {
+        entry_id: this.entryId, revision: this.configuration.revision, ...fields,
+      });
+      this.editor = null;
+      this.selected.clear();
+      this.tell(this.status, this.t(command === "remove_items" ? "deleted" : "saved"));
+      await this.loadPlcs({ keepEditor: true });
+    } catch (error) {
+      this.tell(this.status, error.message || this.t("failed"), true);
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  save() {
+    const editor = this.editor;
+    try {
+      if (editor.mode === "variable") {
+        void this.mutate("save_variable", { original_name: editor.original, variable: editor.variable });
+      } else if (editor.mode === "template") {
+        void this.mutate("save_template", {
+          original_name: editor.original, template: { name: editor.name, mapping: this.cleanMapping(editor.mapping) },
+        });
+      } else if (editor.mode === "batch") {
+        if (!editor.template) throw new Error(this.t("selectTemplate"));
+        const lights = editor.items.map((item) => ({
+          name: item.name, base: item.path, ...(item.override ? { mapping: this.cleanMapping(item.override, true) } : {}),
+        }));
+        void this.mutate("save_lights", { template: editor.template, lights });
+      } else {
+        void this.mutate("save_lights", { lights: [{ name: editor.name, id: editor.id, mapping: this.cleanMapping(editor.mapping) }] });
+      }
+    } catch (error) {
+      this.tell(this.status, error.message || this.t("failed"), true);
+    }
+  }
+
+  confirmRemove(rows) {
+    if (!rows.length || this.busy) return;
+    const caption = rows.every(({ kind }) => kind === "template") ? "deleteTemplateHelp" : "deleteEntityHelp";
+    this.showDialog(this.t("confirmDelete"), element("div", {},
+      element("p", { class: "hint" }, this.t(caption)),
+      element("ul", { class: "confirm-list" }, rows.map((row) => element("li", {}, row.name))),
+      element("div", { class: "form-actions" },
+        button(this.t("cancel"), () => this.dialog.close(), { autofocus: true }),
+        button(this.t("delete"), () => {
+          this.dialog.close();
+          void this.mutate("remove_items", { items: rows.map(({ kind, id }) => ({ kind, id })) });
+        }, { class: "primary danger" }))));
+  }
+
+  openImport() {
+    const path = text("", () => {}, { placeholder: "/config/ads_multi_settings.yaml" });
+    const overwrite = element("input", { type: "checkbox" });
+    const status = element("p", { class: "message", role: "status" });
+    const submit = element("button", { type: "submit", class: "primary" }, this.t("import"));
+    const form = element("form", { onsubmit: async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      this.tell(status, this.t("loading"));
+      try {
+        const file = path.value.trim();
+        await this._hass.callService("ads_multi", "import_settings", {
+          overwrite_existing: overwrite.checked, ...(file ? { file_path: file } : {}),
+        });
+        this.catalogs.clear();
+        this.dialog.close();
+        await this.loadPlcs();
+        this.tell(this.status, this.t("imported"));
+      } catch (error) {
+        this.tell(status, error.message || this.t("failed"), true);
+      } finally {
+        submit.disabled = false;
+      }
+    } }, field(this.t("filePath"), path),
+    element("label", { class: "check-field" }, overwrite, this.t("overwrite")),
+    status, element("div", { class: "form-actions" }, button(this.t("cancel"), () => this.dialog.close()), submit));
+    this.showDialog(this.t("import"), form);
+  }
+}
+
+customElements.define("ads-multi-symbol-browser", AdsMultiManager);

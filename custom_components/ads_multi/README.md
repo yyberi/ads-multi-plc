@@ -23,7 +23,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
 
 ## Requirements
 
-- Home Assistant 2023.1+
+- Home Assistant 2024.12+
 - `pyads >= 3.4.0` (installed automatically via `manifest.json`)
 - Network access to your PLC(s)
 - ADS route configured, or credentials available for automatic route setup
@@ -78,6 +78,14 @@ Open the integration entry and use **Configure** to manage:
 - Add/remove variables
 - Add/edit/remove light profiles
 - Edit route configuration
+
+Administrators can also use **Beckhoff ADS Manager** in the Home Assistant
+sidebar to open PLC settings, view diagnostics, browse symbols, and create or
+delete entities and templates. Use **Browse** beside a symbol field to select
+it in a dialog. A template can apply the same field mapping to multiple lights.
+A light can use separate command and feedback symbols. An empty feedback field
+uses the command symbol for both. Templates and saved lights are included in
+YAML backups.
 
 ## Settings Backup / Restore (YAML)
 

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import struct
 from asyncio import Lock
+from math import isfinite
 from threading import RLock
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import pyads
@@ -16,6 +19,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .ads_connection import ads_type, validate_ads_write
 from .const import CONF_ASYNC_READ, PROFILE_TYPE_LIGHT
 from .entity_profiles import collect_profile_points, get_profiles_by_type
+from .symbols import MAX_PREVIEW_SYMBOLS, SymbolCatalog, read_symbol_catalog
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -24,6 +28,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _ADS_TIMEOUT = 1861
+_SYMBOL_CACHE_SECONDS = 60
 
 
 class AdsPlcCoordinator(DataUpdateCoordinator):
@@ -52,6 +57,8 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         # Notification callbacks only schedule updates and must not take this lock.
         self._plc_lock = RLock()
         self._write_lock = Lock()
+        self._symbol_lock = Lock()
+        self._symbol_cache: tuple[float, SymbolCatalog] | None = None
         self._closed = False
         self._needs_reconnect = False
         self._notifications_initialized = False
@@ -331,6 +338,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                 samples.update(polled)
             except (pyads.ADSError, UpdateFailed):
                 self._needs_reconnect = True
+                self._symbol_cache = None
                 self._notifications_initialized = False
                 # Mark the outage before attempting cleanup calls to an offline PLC.
                 self._notification_generation += 1
@@ -365,6 +373,74 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                     )
                     data[var_name] = None
             return data
+
+    async def async_get_symbol_catalog(self, *, refresh: bool = False) -> SymbolCatalog:
+        """Share a recent symbol snapshot across selectors and browser requests."""
+        requested = monotonic()
+        async with self._symbol_lock:
+            return await self.hass.async_add_executor_job(
+                self._get_symbol_catalog, requested if refresh else None
+            )
+
+    @property
+    def cached_symbol_count(self) -> int | None:
+        """Return the size of the most recently discovered symbol catalog."""
+        cached = self._symbol_cache
+        return len(cached[1].symbols) if cached is not None else None
+
+    def _get_symbol_catalog(self, refresh_requested: float | None) -> SymbolCatalog:
+        with self._plc_lock:
+            self._check_symbol_connection()
+            if self._symbol_cache is not None:
+                cached_at, catalog = self._symbol_cache
+                if monotonic() - cached_at < _SYMBOL_CACHE_SECONDS and (
+                    refresh_requested is None or cached_at >= refresh_requested
+                ):
+                    return catalog
+            try:
+                catalog = read_symbol_catalog(self.plc)
+            except (pyads.ADSError, RuntimeError, struct.error, ValueError) as err:
+                _LOGGER.debug(
+                    "Symbol query failed for PLC '%s': %s", self.plc_name, err
+                )
+                msg = f"Unable to read symbols from PLC '{self.plc_name}'."
+                raise HomeAssistantError(msg) from err
+            self._symbol_cache = monotonic(), catalog
+            return catalog
+
+    def _check_symbol_connection(self) -> None:
+        if self._closed or self._needs_reconnect:
+            msg = f"PLC '{self.plc_name}' is unavailable."
+            raise HomeAssistantError(msg)
+
+    async def async_preview_symbols(self, names: list[str]) -> dict[str, Any]:
+        """Read a small selection of published scalar values on demand."""
+        catalog = await self.async_get_symbol_catalog()
+        points = {
+            name: symbol.supported_type
+            for name in names[:MAX_PREVIEW_SYMBOLS]
+            if (symbol := catalog.symbols.get(name)) and symbol.supported_type
+        }
+        return await self.hass.async_add_executor_job(self._preview_symbols, points)
+
+    def _preview_symbols(self, points: dict[str, str]) -> dict[str, Any]:
+        with self._plc_lock:
+            self._check_symbol_connection()
+            values = {}
+            for name, kind in points.items():
+                try:
+                    value = self.plc.read_by_name(name, ads_type(kind))
+                except (pyads.ADSError, RuntimeError, ValueError) as err:  # noqa: PERF203 - Keep independent preview results.
+                    values[name] = None
+                    if getattr(err, "err_code", None) == _ADS_TIMEOUT:
+                        break
+                else:
+                    values[name] = (
+                        None
+                        if isinstance(value, float) and not isfinite(value)
+                        else value
+                    )
+            return values
 
     @staticmethod
     def _build_read_points(
@@ -459,5 +535,6 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         """Release subscriptions and close after pending ADS work finishes."""
         with self._plc_lock:
             self._closed = True
+            self._symbol_cache = None
             self._release_notifications()
             self.plc.close()

@@ -25,7 +25,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
 
 ## Requirements
 
-- Home Assistant 2023.1+
+- Home Assistant 2024.12+
 - `pyads >= 3.4.0` (installed automatically via `manifest.json`)
 - Network access to your PLC(s)
 - ADS route configured, or credentials available for automatic route setup
@@ -177,6 +177,40 @@ Open the integration entry and use **Configure** to manage:
 - Add/remove variables
 - Add/edit/remove light profiles
 - Edit route configuration
+
+### 3) Manage PLCs, entities, and light templates
+
+As a Home Assistant administrator, open **Beckhoff ADS Manager** in the sidebar.
+**Controllers** links to the Home Assistant connection and route settings.
+**Diagnostics** shows connection status, ADS addressing, and subscription counts.
+In **Symbol browser**, choose a PLC, filter by ADS name, and expand structures
+and array elements. Select a scalar symbol to read its value. **Refresh
+symbols** reads the latest symbol metadata after a TwinCAT change.
+
+1. In **Templates**, pick an example structure such as `GVL_HA.Lights[1]`.
+   Map its relative names such as `bCmdOn` and `bStateOn`, then save the template.
+2. In **Entities → Multiple lights**, choose the template and add the array or individual
+   light paths from the tree. Give each light a name and override any mapping
+   that differs before choosing **Create lights**.
+3. Use **Add entity** to create a light or a standalone PLC variable. Use **Browse**
+   beside a symbol field to select a compatible PLC symbol in a dialog.
+
+Use the row actions to edit or delete an entity or a template. Selecting several
+entity rows lets you delete their configurations together. A writable numeric
+PLC variable can have both a number and a sensor entity. Deleting its
+configuration removes both. A deleted template leaves the lights already
+created from it in place.
+
+The integration writes the command symbol and reads the feedback symbol. Leave
+the feedback field empty to use the command symbol for both. Brightness and color
+temperature share their configured range across command and feedback. Saved
+lights store their own full ADS paths, so later template edits apply to future
+uses of the template. YAML backups include both saved lights and templates.
+
+The browser uses the ADS symbols and type information published by the PLC.
+When a path is missing from the tree, you can still enter it manually. The
+native **Configure** forms also support manual paths and searchable symbol lists
+for PLCs with smaller symbol tables.
 
 ## Settings Backup / Restore (YAML)
 

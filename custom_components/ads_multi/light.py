@@ -16,6 +16,7 @@ from .const import (
     DOMAIN,
     LIGHT_KEY_BRIGHTNESS,
     LIGHT_KEY_COLOR_TEMP,
+    LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
     PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
@@ -25,6 +26,7 @@ from .const import (
     PROFILE_TYPE_LIGHT,
 )
 from .entity_profiles import get_profiles_by_type, slugify_profile_id
+from .helpers import entity_unique_id
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -78,7 +80,7 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
         profile_name: str = profile.get(PROFILE_KEY_NAME, f"Light {index + 1}")
         profile_id = str(profile.get(PROFILE_KEY_ID, "")).strip() or str(profile_name)
         unique_slug = slugify_profile_id(profile_id)
-        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{unique_slug}_light"
+        self._attr_unique_id = entity_unique_id(entry.entry_id, unique_slug, "light")
         self._attr_name = profile_name
 
         if self._color_temp:
@@ -169,7 +171,8 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
     def _read_value(self, point: dict[str, Any]) -> Any:
         if self.coordinator.data is None:
             return None
-        return self.coordinator.data.get(point[PROFILE_KEY_NAME])
+        signal = point.get(LIGHT_KEY_FEEDBACK, point)
+        return self.coordinator.data.get(signal[PROFILE_KEY_NAME])
 
     async def _write_value(self, point: dict[str, Any], value: Any) -> None:
         var_name = str(point[PROFILE_KEY_NAME])

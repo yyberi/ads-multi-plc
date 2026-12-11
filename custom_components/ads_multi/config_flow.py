@@ -8,15 +8,22 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import translation
 from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
 
-from .ads_connection import NUMERIC_BOUNDS, test_connection, validate_numeric_range
+from .ads_connection import (
+    ADS_TYPES,
+    NUMERIC_BOUNDS,
+    test_connection,
+    validate_numeric_range,
+)
 from .const import (
     CLEAR_ROUTE_PASSWORD,
     CONF_AMS_NET_ID,
@@ -65,6 +72,7 @@ from .helpers import (
 )
 from .light_profiles import LIGHT_POINT_KEYS, LIGHT_RANGES, validate_light_profile
 from .route_settings import route_settings, update_route_settings
+from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
 if TYPE_CHECKING:
     from homeassistant.data_entry_flow import FlowResult
@@ -91,25 +99,13 @@ PLC_SCHEMA = vol.Schema(
     }
 )
 
-VARIABLE_TYPES = (
-    "BOOL",
-    "BYTE",
-    "WORD",
-    "DWORD",
-    "INT",
-    "DINT",
-    "REAL",
-    "LREAL",
-    "STRING",
-)
+VARIABLE_TYPES = tuple(ADS_TYPES)
 _MAX_SELECTOR_OPTIONS = 3000
 VARIABLE_SCHEMA = vol.Schema(
     {
         vol.Required("name"): str,
         vol.Required("type"): vol.In(VARIABLE_TYPES),
         vol.Optional("friendly_name", default=""): str,
-        vol.Optional("unit", default=""): str,
-        vol.Optional("device_class", default=""): str,
         vol.Optional("writable", default=False): bool,
         vol.Optional(CONF_ASYNC_READ, default=False): bool,
     }
@@ -421,13 +417,88 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             if user_input["name"] in existing_names:
                 errors["name"] = "variable_exists"
             if not errors:
-                self._variables.append(user_input)
-                return await self._save_and_finish(CONF_VARIABLES)
+                self._draft_variable = user_input
+                return await self.async_step_variable_device_class()
 
         return self.async_show_form(
             step_id="add_variable",
             data_schema=self._variable_form_schema(symbols),
             errors=errors,
+        )
+
+    def _variable_class_group(self) -> str:
+        var_type = self._draft_variable["type"]
+        if var_type == "BOOL":
+            return "switch" if self._draft_variable.get("writable") else "binary_sensor"
+        if var_type in {"STRING", "TIME"}:
+            return var_type.lower()
+        return "sensor"
+
+    async def async_step_variable_device_class(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose a device class for the resolved variable type."""
+        group = self._variable_class_group()
+        classes = VARIABLE_DEVICE_CLASSES.get(group, {})
+        if user_input is not None or not classes:
+            self._draft_variable["device_class"] = (user_input or {}).get(
+                "device_class", ""
+            )
+            return await self.async_step_variable_unit()
+
+        platform = "sensor" if group == "time" else group
+        translations = await translation.async_get_translations(
+            self.hass, self.hass.config.language, "entity_component", {platform}
+        )
+        options = [
+            {
+                "value": key,
+                "label": translations.get(
+                    f"component.{platform}.entity_component.{key}.name",
+                    key.replace("_", " "),
+                ),
+            }
+            for key in classes
+        ]
+        options.sort(key=lambda option: option["label"].casefold())
+        return self.async_show_form(
+            step_id="variable_device_class",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional("device_class"): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options, mode=SelectSelectorMode.DROPDOWN
+                        )
+                    )
+                }
+            ),
+        )
+
+    async def async_step_variable_unit(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose a native unit for the selected device class."""
+        draft = self._draft_variable
+        classes = VARIABLE_DEVICE_CLASSES.get(self._variable_class_group(), {})
+        units = classes.get(draft["device_class"], [])
+        if user_input is not None or len(units) == 1 or draft["type"] == "BOOL":
+            draft["unit"] = (user_input or {}).get("unit", units[0] if units else "")
+            self._variables.append(draft)
+            return await self._save_and_finish(CONF_VARIABLES)
+
+        schema = {vol.Optional("unit"): str}
+        if units:
+            marker = vol.Optional if "" in units else vol.Required
+            schema = {
+                marker("unit"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[unit for unit in units if unit],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        return self.async_show_form(
+            step_id="variable_unit", data_schema=vol.Schema(schema)
         )
 
     async def async_step_remove_variable(

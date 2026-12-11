@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.switch import SwitchEntity
+from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import ATTR_AMS_NET_ID, ATTR_PLC_NAME, ATTR_VAR_NAME, ATTR_VAR_TYPE, DOMAIN
@@ -55,6 +56,10 @@ class AdsPlcSwitch(CoordinatorEntity, SwitchEntity):
 
         self._attr_unique_id = entity_unique_id(entry.entry_id, var_name, "switch")
         self._attr_name = friendly
+        with suppress(ValueError):
+            self._attr_device_class = SwitchDeviceClass(
+                variable.get("device_class", "")
+            )
 
     @property
     def is_on(self) -> bool | None:

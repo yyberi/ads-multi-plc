@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
+from homeassistant.components.number.const import DEVICE_CLASS_UNITS
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -57,7 +58,13 @@ class AdsPlcNumber(CoordinatorEntity, NumberEntity):
 
         self._attr_unique_id = entity_unique_id(entry.entry_id, var_name, "number")
         self._attr_name = friendly
-        self._attr_native_unit_of_measurement = variable.get("unit") or None
+        unit = variable.get("unit") or None
+        self._attr_native_unit_of_measurement = unit
+        device_class = variable.get("device_class", "")
+        if isinstance(device_class, str) and unit in DEVICE_CLASS_UNITS.get(
+            device_class, ()
+        ):
+            self._attr_device_class = NumberDeviceClass(device_class)
         self._attr_mode = NumberMode.BOX
 
         var_type = variable["type"].upper()

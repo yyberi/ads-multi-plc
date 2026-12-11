@@ -55,12 +55,24 @@
           "name": "Muuttujan nimi",
           "type": "Tyyppi",
           "friendly_name": "Näyttönimi",
-          "unit": "Yksikkö",
-          "device_class": "Device class",
           "writable": "Kirjoitettava",
           "async_read": "Asynkroninen luenta (ADS notification)"
         },
         "description": "Valitse PLC-symboli tai kirjoita sen koko polku. Valitun symbolin tyyppi tunnistetaan automaattisesti. Laajaa symbolitaulua voi selata PLC Symbol Browser -paneelissa."
+      },
+      "variable_device_class": {
+        "title": "Valitse laiteluokka",
+        "description": "Voit jatkaa myös ilman laiteluokkaa.",
+        "data": {
+          "device_class": "Laiteluokka"
+        }
+      },
+      "variable_unit": {
+        "title": "Määritä yksikkö",
+        "description": "Anna yksikkö, jossa PLC lähettää muuttujan arvon.",
+        "data": {
+          "unit": "Yksikkö"
+        }
       },
       "remove_variable": {
         "title": "Poista muuttuja",

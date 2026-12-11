@@ -65,6 +65,18 @@ function formValues(inputs) {
   ]));
 }
 
+function variableClassGroup({ type, writable }) {
+  if (type === "BOOL") return writable ? "switch" : "binary_sensor";
+  if (type === "TIME") return "time";
+  if (type === "STRING") return "string";
+  return "sensor";
+}
+
+function unitForClass(units, currentUnit) {
+  if (units.includes(currentUnit)) return currentUnit;
+  return units.length === 1 ? units[0] : units.includes("") ? "" : undefined;
+}
+
 class AdsMultiManager extends HTMLElement {
   constructor() {
     super();
@@ -658,7 +670,7 @@ class AdsMultiManager extends HTMLElement {
     if (mode === "variable") {
       this.editor.original = profile.name;
       const { name = "", type = "BOOL", friendly_name, unit, device_class, writable, async_read } = profile;
-      this.editor.variable = { name, type, friendly_name, unit, device_class, writable, async_read };
+      this.editor.variable = { name, type, friendly_name, unit: unit ?? "", device_class, writable, async_read };
     }
     this.tell(this.status);
     this.render();
@@ -724,23 +736,87 @@ class AdsMultiManager extends HTMLElement {
 
   renderVariable(form) {
     const { variable, original } = this.editor;
-    const type = select(variable.type, VARIABLE_TYPES.map((kind) => [kind, kind]), (kind) => { variable.type = kind; }, this.t("type"));
+    const deviceClasses = this.panel?.config?.variable_device_classes;
+    const metadata = element("div", { class: "two-fields" });
+    const updateKind = (changes) => {
+      const previousGroup = variableClassGroup(variable);
+      Object.assign(variable, changes);
+      const group = variableClassGroup(variable);
+      if (group === previousGroup) return;
+      const classes = deviceClasses?.[group];
+      const units = classes && Object.hasOwn(classes, variable.device_class) ? classes[variable.device_class] : null;
+      if (deviceClasses && !units) {
+        variable.device_class = "";
+      }
+      if (variable.type === "BOOL") variable.unit = "";
+      else variable.unit = units ? unitForClass(units, variable.unit) : variable.unit ?? "";
+      this.renderVariableMetadata(metadata, variable, deviceClasses);
+    };
+    const type = select(variable.type, VARIABLE_TYPES.map((kind) => [kind, kind]),
+      (kind) => updateKind({ type: kind }), this.t("type"));
     const symbol = text(variable.name, (name) => { variable.name = name; }, { required: true, readonly: Boolean(original) });
-    const writable = element("input", { type: "checkbox", onchange: (event) => { variable.writable = event.target.checked; } });
+    const writable = element("input", { type: "checkbox", onchange: (event) => updateKind({ writable: event.target.checked }) });
     const asyncRead = element("input", { type: "checkbox", onchange: (event) => { variable.async_read = event.target.checked; } });
     writable.checked = Boolean(variable.writable);
     asyncRead.checked = Boolean(variable.async_read);
     form.append(this.withPicker(this.t("path"), symbol, {
       accepts: (item) => VARIABLE_TYPES.includes(item.supported_type),
-      onPick: ({ symbol }) => { variable.type = symbol.supported_type; type.value = variable.type; },
+      onPick: ({ symbol }) => { updateKind({ type: symbol.supported_type }); type.value = variable.type; },
     }, !original),
     field(this.t("type"), type),
     field(this.t("entityName"), text(variable.friendly_name, (name) => { variable.friendly_name = name; })),
-    element("div", { class: "two-fields" },
-      field(this.t("unit"), text(variable.unit, (unit) => { variable.unit = unit; })),
-      field(this.t("deviceClass"), text(variable.device_class, (value) => { variable.device_class = value; }))),
+    metadata,
     element("label", { class: "check-field" }, writable, this.t("writable")),
     element("label", { class: "check-field" }, asyncRead, this.t("asyncRead")));
+    this.renderVariableMetadata(metadata, variable, deviceClasses);
+    if (!deviceClasses) form.append(element("p", { class: "message", "data-error": "true" },
+      this.t("deviceClassesUnavailable")));
+  }
+
+  renderVariableMetadata(fields, variable, deviceClasses) {
+    const group = variableClassGroup(variable);
+    const classes = deviceClasses?.[group] ?? {};
+    const classLabel = this.t("deviceClass");
+    const unitLabel = this.t("unit");
+    const updateUnit = (unit) => { variable.unit = unit; };
+    const platform = group === "time" ? "sensor" : group;
+    const choices = Object.keys(classes).map((id) => [
+      id,
+      this._hass.localize?.(`component.${platform}.entity_component.${id}.name`) || id.replaceAll("_", " "),
+    ]).sort((a, b) => a[1].localeCompare(b[1], this.language));
+    choices.unshift(["", this.t("noDeviceClass")]);
+    if (variable.device_class && !Object.hasOwn(classes, variable.device_class)) {
+      choices.push([variable.device_class, variable.device_class]);
+    }
+
+    const unitField = element("div", {});
+    const showUnits = () => {
+      const units = Object.hasOwn(classes, variable.device_class) ? classes[variable.device_class] : null;
+      let input;
+      if (units) {
+        const options = units.map((unit) => [unit, unit || this.t("noUnit")]);
+        const missing = variable.unit === undefined;
+        const currentUnit = variable.unit ?? "";
+        if (!units.includes(currentUnit)) {
+          options.unshift([currentUnit, currentUnit || this.t(missing ? "chooseUnit" : "noUnit")]);
+        }
+        input = select(currentUnit, options, updateUnit, unitLabel);
+        input.required = missing;
+        input.disabled = options.length === 1 && currentUnit === "";
+      } else if (variable.type !== "BOOL" || variable.unit) {
+        input = text(variable.unit, updateUnit);
+      }
+      unitField.replaceChildren(input ? field(unitLabel, input) : null);
+      unitField.hidden = !input;
+    };
+    const deviceClass = select(variable.device_class ?? "", choices, (value) => {
+      variable.device_class = value;
+      variable.unit = Object.hasOwn(classes, value) ? unitForClass(classes[value], variable.unit) : variable.unit ?? "";
+      showUnits();
+    }, classLabel);
+    deviceClass.disabled = !deviceClasses;
+    fields.replaceChildren(field(classLabel, deviceClass), unitField);
+    showUnits();
   }
 
   renderTemplate(form) {
@@ -962,4 +1038,8 @@ class AdsMultiManager extends HTMLElement {
   }
 }
 
-customElements.define("ads-multi-symbol-browser", AdsMultiManager);
+// The resource directory is shared by this version of the panel and its imports.
+const panelDirectory = new URL(import.meta.url).pathname.split("/").at(-2);
+const panelElement = panelDirectory.startsWith("ads-multi-symbol-browser-")
+  ? panelDirectory : "ads-multi-symbol-browser";
+customElements.define(panelElement, AdsMultiManager);

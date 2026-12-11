@@ -54,6 +54,7 @@ from .managed_entities import managed_rows, registered_ids, variable_platforms
 from .route_settings import route_settings, update_route_settings
 from .settings import async_export_settings_to_yaml, validate_variables
 from .symbols import MAX_PREVIEW_SYMBOLS
+from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -68,17 +69,31 @@ _ENTRY = {vol.Required("entry_id"): str}
 _LOGGER = logging.getLogger(__name__)
 
 
+def _frontend_version(assets: Path) -> str:
+    """Fingerprint the frontend modules and stylesheet as a single version."""
+    digest = hashlib.sha256()
+    for path in sorted(assets.iterdir()):
+        if path.suffix in {".js", ".css"}:
+            digest.update(path.name.encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
 async def async_register_symbol_panel(hass: HomeAssistant) -> None:
     """Expose the panel and its local static assets once per integration setup."""
     assets = Path(__file__).parent / "frontend"
+    version = await hass.async_add_executor_job(_frontend_version, assets)
+    component = f"{_PANEL_PATH}-{version}"
+    static_path = f"{_STATIC_PATH}/{component}"
     await hass.http.async_register_static_paths(
-        [StaticPathConfig(_STATIC_PATH, str(assets), cache_headers=False)]
+        [StaticPathConfig(static_path, str(assets), cache_headers=False)]
     )
     await panel_custom.async_register_panel(
         hass,
-        webcomponent_name=_PANEL_PATH,
+        webcomponent_name=component,
         frontend_url_path=_PANEL_PATH,
-        module_url=f"{_STATIC_PATH}/plc-symbol-browser.js",
+        module_url=f"{static_path}/plc-symbol-browser.js",
+        config={"variable_device_classes": VARIABLE_DEVICE_CLASSES},
         require_admin=True,
         config_panel_domain=DOMAIN,
     )

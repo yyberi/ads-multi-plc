@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pyads
+from homeassistant import loader
 from homeassistant.components.frontend import DATA_PANELS
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -22,6 +23,7 @@ from custom_components.ads_multi.const import DOMAIN
 from custom_components.ads_multi.coordinator import AdsPlcCoordinator
 from custom_components.ads_multi.helpers import entity_unique_id
 from custom_components.ads_multi.light import AdsPlcLight
+from custom_components.ads_multi.panel import _frontend_version
 from custom_components.ads_multi.settings import (
     _entry_to_export_payload,
     _validate_import_payload,
@@ -63,6 +65,14 @@ def ads_symbol(plc, name, symbol_type):
 
 
 class SymbolDiscoveryTests(unittest.TestCase):
+    def test_frontend_version_changes_when_a_dependency_changes(self):
+        assets = Path(self.enterContext(TemporaryDirectory()))
+        (assets / "plc-symbol-browser.js").write_text('import "./strings.js";')
+        (assets / "strings.js").write_text('export const label = "old";')
+        version = _frontend_version(assets)
+        (assets / "strings.js").write_text('export const label = "new";')
+        self.assertNotEqual(_frontend_version(assets), version)
+
     def test_expands_arrays_even_when_plc_only_uploads_parent_symbols(self):
         data_types = type_entry(
             "ST_Light",
@@ -191,8 +201,21 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(panel.require_admin)
         self.assertEqual(panel.config_panel_domain, DOMAIN)
         self.assertIsNone(panel.sidebar_title)
+        classes = panel.config["variable_device_classes"]
+        self.assertEqual(set(classes["sensor"]["temperature"]), {"°C", "°F", "K"})
+        self.assertEqual(classes["sensor"]["humidity"], ["%"])
+        self.assertEqual(classes["sensor"]["aqi"], [""])
+        self.assertNotIn("timestamp", classes["sensor"])
+        self.assertEqual(classes["time"], {"duration": ["ms"]})
+        self.assertEqual(classes["binary_sensor"]["door"], [""])
+        self.assertEqual(classes["switch"]["outlet"], [""])
         paths = self.hass.http.async_register_static_paths.await_args.args[0]
         self.assertTrue((Path(paths[0].path) / "plc-symbol-browser.js").is_file())
+        custom_panel = panel.config["_panel_custom"]
+        self.assertTrue(paths[0].url_path.endswith("/" + custom_panel["name"]))
+        self.assertEqual(
+            custom_panel["module_url"], paths[0].url_path + "/plc-symbol-browser.js"
+        )
         with self.assertRaises(Unauthorized):
             self.send("configuration", admin=False)
         with self.assertRaises(Unauthorized):
@@ -335,6 +358,52 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
             all(registry.async_get(entity_id) is None for entity_id in registered)
         )
         self.assertIsNotNone(registry.async_get(diagnostic.entity_id))
+
+    async def test_native_add_variable_offers_units_for_the_selected_class(self):
+        loader.async_setup(self.hass)
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_add"
+        flow.context = {}
+        self.hass.data[DOMAIN][self.entry.entry_id] = {
+            "coordinator": SimpleNamespace(
+                async_get_symbol_catalog=AsyncMock(
+                    return_value=SimpleNamespace(
+                        symbols={"GVL.Temp": PlcSymbol("GVL.Temp", "REAL")}
+                    )
+                )
+            )
+        }
+        await flow.async_step_init()
+        classes = await flow.async_step_add_variable(
+            {"name": "GVL.Temp", "type": "BOOL"}
+        )
+        self.assertEqual(classes["step_id"], "variable_device_class")
+        selector = classes["data_schema"].schema["device_class"]
+        self.assertEqual(selector.config["mode"], "dropdown")
+        self.assertIn(
+            "temperature", {item["value"] for item in selector.config["options"]}
+        )
+        units = await flow.async_step_variable_device_class(
+            {"device_class": "temperature"}
+        )
+        self.assertEqual(units["step_id"], "variable_unit")
+        selector = units["data_schema"].schema["unit"]
+        self.assertEqual(selector.config["mode"], "dropdown")
+        self.assertEqual(set(selector.config["options"]), {"°C", "°F", "K"})
+        result = await flow.async_step_variable_unit({"unit": "°C"})
+        self.assertEqual(
+            result["data"]["variables"],
+            [
+                {
+                    "name": "GVL.Temp",
+                    "type": "REAL",
+                    "device_class": "temperature",
+                    "unit": "°C",
+                }
+            ],
+        )
 
     async def test_manager_template_deletion_keeps_materialized_lights(self):
         self.entry.options = {

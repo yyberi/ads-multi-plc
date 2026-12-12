@@ -890,10 +890,12 @@ class AdsMultiManager extends HTMLElement {
     for (const role of ROLES) {
       const point = mapping[role] ||= {};
       const feedback = point.feedback ||= {};
+      point.type ||= role === "on_off" ? "BOOL" : "INT";
+      feedback.type ||= point.type;
       const section = element("div", { class: "mapping-role" }, element("h3", {}, this.t(role)));
       for (const [signal, key] of [[point, "command"], [feedback, "feedback"]]) {
         const kinds = role === "on_off" ? ["BOOL"] : NUMERIC_TYPES;
-        const type = select(signal.type || (role === "on_off" ? "BOOL" : point.type || "INT"),
+        const type = select(signal.type,
           kinds.map((kind) => [kind, kind]), (kind) => { signal.type = kind; }, this.t(key) + " " + this.t("type"));
         const input = text(signal.name, (name) => {
           signal.name = name;

@@ -80,8 +80,9 @@ and manage entities and templates. **Add PLC** opens a form in the Manager and
 uses the original connection test. **Remove PLC** removes the connection and
 its configuration from Home Assistant and updates the automatic YAML backup.
 The ADS route on the PLC remains in place.
-Use **Browse** beside a symbol field to select it in a dialog. A template can
-apply the same field mapping to multiple lights.
+**Browse** shows the same symbol tree and search results as **Symbol browser**.
+You can select symbols that match the field and any chosen sample structure.
+A template can apply the same field mapping to multiple lights.
 A light can use separate command and feedback symbols. An empty feedback field
 uses the command symbol for both. Templates and saved lights are included in
 YAML backups.

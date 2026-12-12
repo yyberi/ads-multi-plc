@@ -526,6 +526,7 @@ class AdsMultiManager extends HTMLElement {
     });
     const body = element("div", {},
       element("p", { class: "hint" }, this.plcs.find(({ id }) => id === this.entryId)?.name || ""),
+      element("p", { class: "hint" }, this.t("pickerHelp")),
       status, tree.body);
     this.showDialog(this.t(choosePath ? "chooseStructure" : "selectSymbol"), body);
     tree.search.focus();

@@ -198,7 +198,9 @@ symbols** reads the latest symbol metadata after a TwinCAT change.
    light paths from the tree. Give each light a name and override any mapping
    that differs before choosing **Create lights**.
 3. Use **Add entity** to create a light or a standalone PLC variable. Use **Browse**
-   beside a symbol field to select a compatible PLC symbol in a dialog.
+   beside a symbol field to search the same tree as in **Symbol browser**.
+   You can expand all function blocks and arrays. Only symbols compatible with
+   the field and the selected sample structure are selectable.
 
 Use the row actions to edit or delete an entity or a template. Selecting several
 entity rows lets you delete their configurations together. A writable numeric

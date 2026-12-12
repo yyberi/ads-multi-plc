@@ -64,7 +64,8 @@ export class SymbolTree {
     const visible = new Set();
     const matching = new Set();
     const mark = (node) => {
-      const own = (this.canPick(node) || this.showValues) && (!query || node.path?.toLocaleLowerCase().includes(query));
+      // Field compatibility controls selection only. Both views search the full tree.
+      const own = !query || node.path?.toLocaleLowerCase().includes(query);
       let included = own;
       for (const child of node.sorted) included = mark(child) || included;
       if (own) matching.add(node);
@@ -118,13 +119,18 @@ export class SymbolTree {
       icon(hasChildren ? open ? "chevron-down" : "chevron-right" : "circle-small"),
       icon(hasChildren ? open ? "folder-open-outline" : "folder-outline" : "variable"),
     ];
-    const label = hasChildren || pickable
-      ? element("button", {
-        type: "button", class: "symbol-name", title: node.path,
-        onclick: hasChildren ? toggle : selectNode,
-        "aria-expanded": hasChildren ? String(open) : undefined,
-      }, glyphs, node.label)
-      : element("span", { class: "symbol-name", title: node.path }, glyphs, node.label);
+    const typeLabel = element("span", { class: "symbol-type" }, node.symbol?.type || "");
+    if (pickable && !hasChildren && !this.showValues && !this.choosePath) {
+      return element("button", { type: "button", class: "symbol-row", onclick: selectNode },
+        element("span", { class: "symbol-name", title: node.path }, glyphs, node.label),
+        typeLabel, element("span", { class: "pick-action" }, this.t("select")));
+    }
+    const label = element("button", {
+      type: "button", class: "symbol-name", title: node.path,
+      disabled: !hasChildren && !pickable,
+      onclick: hasChildren ? toggle : selectNode,
+      "aria-expanded": hasChildren ? String(open) : undefined,
+    }, glyphs, node.label);
     const use = this.onUse && (hasChildren || this.canPick(node)) && (hasChildren || this.showValues)
       ? button(this.t("usePath"), () => this.onUse(node), { class: "small" })
       : (hasChildren || this.choosePath) && pickable && !this.showValues
@@ -136,7 +142,7 @@ export class SymbolTree {
       : "";
     return element("div", {
       class: "symbol-row", "data-selected": String(this.selected === node.path),
-    }, label, element("span", { class: "symbol-type" }, node.symbol?.type || ""),
+    }, label, typeLabel,
     this.showValues ? element("output", { class: "symbol-value", "data-on": String(value === true) }, preview) : null,
     use);
   }

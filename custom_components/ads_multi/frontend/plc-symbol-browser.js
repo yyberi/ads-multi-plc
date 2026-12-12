@@ -454,7 +454,14 @@ class AdsMultiManager extends HTMLElement {
       this.searchTree = new SymbolTree({
         t: this.t, values: this.values, showValues: true,
         onPick: (node) => this.preview([node.path]),
-        onUse: (node) => { this.go("entities"); this.openEditor("light", {}, node.path); },
+        onUse: (node) => {
+          this.go("entities");
+          if (node.symbol?.supported_type === "BOOL") {
+            this.openEditor("light", { on_off: { name: node.path, type: "BOOL" } });
+          } else {
+            this.openEditor("light", {}, node.path);
+          }
+        },
       });
     }
     const tree = this.searchTree;
@@ -526,6 +533,7 @@ class AdsMultiManager extends HTMLElement {
     });
     const body = element("div", {},
       element("p", { class: "hint" }, this.plcs.find(({ id }) => id === this.entryId)?.name || ""),
+      !choosePath ? element("p", { class: "hint" }, this.t("pickerHelp")) : null,
       status, tree.body);
     this.showDialog(this.t(choosePath ? "chooseStructure" : "selectSymbol"), body);
     tree.search.focus();

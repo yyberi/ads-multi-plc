@@ -147,6 +147,9 @@ button.primary.danger, button.primary.danger:hover { background: var(--negative)
 .symbol-value[data-on="true"] { color: var(--positive); }
 .picker-tree :is(.tree-heading, .symbol-row) { grid-template-columns: minmax(70px, 1fr) minmax(42px, 24%) auto; }
 .picker-tree .tree { max-height: min(53vh, 490px); }
+button.symbol-row { width: 100%; text-align: start; border-width: 0 0 1px; border-radius: 0; }
+button.symbol-row .symbol-name { padding-inline: 10px; }
+.pick-action { color: var(--accent); font-weight: 600; }
 
 dialog {
   width: min(720px, calc(100vw - 28px)); max-width: 720px;

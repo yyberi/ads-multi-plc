@@ -191,6 +191,7 @@ and separately saved YAML exports remain available.
 In **Symbol browser**, choose a PLC, filter by ADS name, and expand structures
 and array elements. Select a scalar symbol to read its value. **Refresh
 symbols** reads the latest symbol metadata after a TwinCAT change.
+For a BOOL symbol, **Use path** opens a new light with the on/off command filled in.
 
 1. In **Templates**, pick an example structure such as `GVL_HA.Lights[1]`.
    Map its relative names such as `bCmdOn` and `bStateOn`, then save the template.
@@ -198,7 +199,9 @@ symbols** reads the latest symbol metadata after a TwinCAT change.
    light paths from the tree. Give each light a name and override any mapping
    that differs before choosing **Create lights**.
 3. Use **Add entity** to create a light or a standalone PLC variable. Use **Browse**
-   beside a symbol field to select a compatible PLC symbol in a dialog.
+   beside a symbol field to search the same tree as in **Symbol browser**.
+   Expand function blocks and arrays, then click anywhere on a compatible symbol
+   row to fill the field. Incompatible symbols are dimmed.
 
 Use the row actions to edit or delete an entity or a template. Selecting several
 entity rows lets you delete their configurations together. A writable numeric

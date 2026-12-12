@@ -9,10 +9,10 @@ FRONTEND = Path(__file__).resolve().parents[1] / "custom_components/ads_multi/fr
 
 
 class LightMappingTests(unittest.TestCase):
-    def test_saved_types_match_the_form(self):
+    def setUp(self):
         playwright = self.enterContext(sync_playwright())
         browser = self.enterContext(playwright.chromium.launch())
-        page = browser.new_page()
+        self.page = page = browser.new_page()
         page.route(
             "http://manager.test/*",
             lambda route: route.fulfill(
@@ -28,6 +28,101 @@ class LightMappingTests(unittest.TestCase):
         )
         page.goto("http://manager.test/")
 
+    def test_picker_shows_the_same_function_block_symbols_as_the_browser(self):
+        page = self.page
+        page.evaluate(
+            """() => {
+                const panel = document.createElement("ads-multi-symbol-browser");
+                panel.dialog = document.createElement("dialog");
+                panel.configuration = {templates: []};
+                panel.editor = {mode: "light", mapping: {}, name: "Test", base: ""};
+                panel.catalogs.set(panel.entryId, {symbols: [
+                    {name: "MAIN.fbLight", type: "FB_Light"},
+                    {name: "MAIN.fbLight.bOn", type: "BOOL", supported_type: "BOOL"},
+                    {name: "MAIN.fbLight.fbDim.level", type: "T_LEVEL", supported_type: "BYTE"},
+                    {name: "MAIN.fbLight.fbDim.raw", type: "UINT"},
+                    {name: "MAIN.fbLight.states[1]", type: "STRING", supported_type: "STRING"},
+                ]});
+                document.body.replaceChildren(panel.symbolBrowser(), panel.renderEditor(), panel.dialog);
+            }"""
+        )
+        browser = page.locator(".browser")
+        dialog = page.locator("dialog")
+
+        def paths(container):
+            return container.locator(".symbol-name").evaluate_all(
+                "items => items.map(item => item.title)"
+            )
+
+        browser.locator('input[type="search"]').fill("fblight")
+        expected = paths(browser)
+        level = "MAIN.fbLight.fbDim.level"
+        state = "MAIN.fbLight.bOn"
+        self.assertIn(level, expected)
+        self.assertIn("MAIN.fbLight.fbDim.raw", expected)
+        self.assertIn("MAIN.fbLight.states[1]", expected)
+
+        for index, valid, invalid in ((0, state, level), (1, level, state)):
+            command = page.locator(".mapping-role").nth(index).locator(".signal").first
+            command.locator("button").click()
+            search = dialog.locator('input[type="search"]')
+            search.fill("fblight")
+            self.assertEqual(paths(dialog), expected)
+            self.assertTrue(dialog.get_by_title(invalid, exact=True).is_disabled())
+            search.fill("fbDim.raw")
+            self.assertIn("MAIN.fbLight.fbDim.raw", paths(dialog))
+            search.fill("")
+            for path in ("MAIN", "MAIN.fbLight", "MAIN.fbLight.fbDim"):
+                dialog.get_by_title(path, exact=True).click()
+            dialog.get_by_title(valid, exact=True).click()
+            self.assertFalse(dialog.is_visible())
+            self.assertEqual(command.locator("input").input_value(), valid)
+        self.assertEqual(command.locator("select").input_value(), "BYTE")
+
+    def test_select_boolean_from_browser_and_light_picker(self):
+        page = self.page
+        name = "LIGHTS.fbRoom.bRemoteControl"
+        page.evaluate(
+            """name => {
+                const panel = document.createElement("ads-multi-symbol-browser");
+                const catalog = {symbols: [{name, type: "BOOL", supported_type: "BOOL"}]};
+                panel.hass = {language: "fi", callWS: async ({type}) => ({
+                    get: {name: "ADS"},
+                    plcs: [{id: "test", name: "Test", entity_count: 0}],
+                    configuration: {templates: [], entities: []},
+                    symbols: catalog,
+                    preview: {[name]: true},
+                })[type.split("/").pop()]};
+                document.body.replaceChildren(panel);
+            }""",
+            name,
+        )
+        page.get_by_role("button", name="Symboliselain").click()
+        page.locator(".browser input[type=search]").fill(name)
+        row = page.locator(".browser .symbol-row").filter(has_text="bRemoteControl")
+        row.get_by_title(name).click()
+        self.assertEqual(row.locator("output").inner_text(), "TRUE")
+        row.get_by_role("button", name="Käytä polkua").click()
+        signals = page.locator(".mapping-role").first.locator(".signal")
+        command = signals.first.locator("input")
+        self.assertEqual(command.input_value(), name)
+        command.fill("")
+        signals.first.locator("button").click()
+        dialog = page.locator("dialog")
+        dialog.locator("input[type=search]").fill("bRemoteControl")
+        dialog.get_by_text("Valitse", exact=True).click()
+        self.assertFalse(dialog.is_visible())
+        self.assertEqual(command.input_value(), name)
+
+        signals.last.locator("button").click()
+        dialog.locator("input[type=search]").fill(name)
+        dialog.get_by_text("BOOL", exact=True).click(timeout=2500)
+        self.assertFalse(dialog.is_visible())
+        self.assertEqual(signals.last.locator("input").input_value(), name)
+        self.assertEqual(signals.last.locator("select").input_value(), "BOOL")
+
+    def test_saved_types_match_the_form(self):
+        page = self.page
         for mode in ("light", "template", "batch"):
             with self.subTest(mode=mode):
                 page.evaluate(

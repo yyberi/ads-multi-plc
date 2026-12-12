@@ -79,6 +79,48 @@ class LightMappingTests(unittest.TestCase):
             self.assertEqual(command.locator("input").input_value(), valid)
         self.assertEqual(command.locator("select").input_value(), "BYTE")
 
+    def test_select_boolean_from_browser_and_light_picker(self):
+        page = self.page
+        name = "LIGHTS.fbRoom.bRemoteControl"
+        page.evaluate(
+            """name => {
+                const panel = document.createElement("ads-multi-symbol-browser");
+                const catalog = {symbols: [{name, type: "BOOL", supported_type: "BOOL"}]};
+                panel.hass = {language: "fi", callWS: async ({type}) => ({
+                    get: {name: "ADS"},
+                    plcs: [{id: "test", name: "Test", entity_count: 0}],
+                    configuration: {templates: [], entities: []},
+                    symbols: catalog,
+                    preview: {[name]: true},
+                })[type.split("/").pop()]};
+                document.body.replaceChildren(panel);
+            }""",
+            name,
+        )
+        page.get_by_role("button", name="Symboliselain").click()
+        page.locator(".browser input[type=search]").fill(name)
+        row = page.locator(".browser .symbol-row").filter(has_text="bRemoteControl")
+        row.get_by_title(name).click()
+        self.assertEqual(row.locator("output").inner_text(), "TRUE")
+        row.get_by_role("button", name="Käytä polkua").click()
+        signals = page.locator(".mapping-role").first.locator(".signal")
+        command = signals.first.locator("input")
+        self.assertEqual(command.input_value(), name)
+        command.fill("")
+        signals.first.locator("button").click()
+        dialog = page.locator("dialog")
+        dialog.locator("input[type=search]").fill("bRemoteControl")
+        dialog.get_by_text("Valitse", exact=True).click()
+        self.assertFalse(dialog.is_visible())
+        self.assertEqual(command.input_value(), name)
+
+        signals.last.locator("button").click()
+        dialog.locator("input[type=search]").fill(name)
+        dialog.get_by_text("BOOL", exact=True).click(timeout=2500)
+        self.assertFalse(dialog.is_visible())
+        self.assertEqual(signals.last.locator("input").input_value(), name)
+        self.assertEqual(signals.last.locator("select").input_value(), "BOOL")
+
     def test_saved_types_match_the_form(self):
         page = self.page
         for mode in ("light", "template", "batch"):

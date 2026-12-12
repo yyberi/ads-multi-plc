@@ -119,6 +119,12 @@ export class SymbolTree {
       icon(hasChildren ? open ? "chevron-down" : "chevron-right" : "circle-small"),
       icon(hasChildren ? open ? "folder-open-outline" : "folder-outline" : "variable"),
     ];
+    const typeLabel = element("span", { class: "symbol-type" }, node.symbol?.type || "");
+    if (pickable && !hasChildren && !this.showValues && !this.choosePath) {
+      return element("button", { type: "button", class: "symbol-row", onclick: selectNode },
+        element("span", { class: "symbol-name", title: node.path }, glyphs, node.label),
+        typeLabel, element("span", { class: "pick-action" }, this.t("select")));
+    }
     const label = element("button", {
       type: "button", class: "symbol-name", title: node.path,
       disabled: !hasChildren && !pickable,
@@ -136,7 +142,7 @@ export class SymbolTree {
       : "";
     return element("div", {
       class: "symbol-row", "data-selected": String(this.selected === node.path),
-    }, label, element("span", { class: "symbol-type" }, node.symbol?.type || ""),
+    }, label, typeLabel,
     this.showValues ? element("output", { class: "symbol-value", "data-on": String(value === true) }, preview) : null,
     use);
   }

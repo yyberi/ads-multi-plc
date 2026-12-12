@@ -8,10 +8,7 @@ from asyncio import Lock
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.helpers.device_registry import DeviceInfo
-
 from .const import CONF_ASYNC_READ, DOMAIN
-from .entity_profiles import slugify_profile_id
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -40,15 +37,6 @@ _ENTITY_SUFFIXES = {
 def entity_unique_id(entry_id: str, key: str, platform: str) -> str:
     """Build the existing registry ID for one configured PLC entity."""
     return f"{DOMAIN}_{entry_id}_{key}{_ENTITY_SUFFIXES.get(platform, '')}"
-
-
-def light_device_info(entry_id: str, profile: dict[str, Any]) -> DeviceInfo:
-    """Group a light and its attached entities on one Home Assistant device."""
-    key = profile.get("id") or slugify_profile_id(profile["name"])
-    return DeviceInfo(
-        identifiers={(DOMAIN, entity_unique_id(entry_id, key, "light"))},
-        name=profile["name"],
-    )
 
 
 def domain_state(hass: HomeAssistant) -> dict[str, Any]:

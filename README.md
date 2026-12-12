@@ -13,7 +13,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
   - `binary_sensor`
   - `switch`
   - `number`
-- Light devices with optional brightness, color temperature, RGB, sensors and command buttons
+- Light profiles with optional brightness, color temperature, RGB, sensors and command buttons
 - Optional automatic ADS route setup during onboarding
 - Hybrid read model:
   - Polling for regular reads
@@ -349,8 +349,10 @@ Variable fields:
 ## Light Profiles
 
 In **Entities → Add entity → Light**, enter a name and a `BOOL` on/off command.
-Each light becomes a Home Assistant device. Enable any combination of the
-following controls and select their PLC symbols with **Browse**.
+The integration overview lists only PLC devices. Lights, sensors and buttons
+remain available as individual entities. ADS Manager groups them by light
+profile. Enable any combination of the following controls and select their
+PLC symbols with **Browse**.
 
 - **Brightness** defaults to a PLC range of 0–100.
 - **Color temperature** uses kelvins and defaults to 2700–6500 K.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.helpers import device_registry as dr
@@ -18,7 +19,7 @@ from .const import (
     PROFILE_TYPE_LIGHT,
 )
 from .entity_profiles import get_profiles_by_type, light_extra_key
-from .helpers import entity_unique_id, light_device_info
+from .helpers import entity_unique_id
 from .sensor import SENSOR_TYPES
 
 if TYPE_CHECKING:
@@ -68,16 +69,37 @@ def remove_retired_lights(
         for entity_id in registered_ids(registry, entry_id, key, (platform,)):
             registry.async_remove(entity_id)
 
-    current_ids = {
-        profile[PROFILE_KEY_ID]
-        for profile in get_profiles_by_type(current, PROFILE_TYPE_LIGHT)
-    }
-    for profile in get_profiles_by_type(previous, PROFILE_TYPE_LIGHT):
-        if profile[PROFILE_KEY_ID] in current_ids:
+
+def detach_legacy_light_devices(hass: HomeAssistant, entry_id: str) -> None:
+    """Keep existing entities when retiring the old per-light device rows."""
+    devices = dr.async_get(hass)
+    registry = er.async_get(hass)
+    legacy_id = re.compile(rf"{DOMAIN}_{re.escape(entry_id)}_[a-z0-9_]+_light")
+    for device in dr.async_entries_for_config_entry(devices, entry_id):
+        if not any(
+            domain == DOMAIN and legacy_id.fullmatch(key)
+            for domain, key in device.identifiers
+        ):
             continue
-        identifiers = light_device_info(entry_id, profile)["identifiers"]
-        devices = dr.async_get(hass)
-        if device := devices.async_get_device(identifiers=identifiers):
+        members = er.async_entries_for_device(
+            registry, device.id, include_disabled_entities=True
+        )
+        for entity in members:
+            if entity.platform != DOMAIN or entity.config_entry_id != entry_id:
+                continue
+            # Preserve inherited room assignments and user-disabled lights.
+            disabled_by = entity.disabled_by
+            if disabled_by == er.RegistryEntryDisabler.DEVICE:
+                disabled_by = er.RegistryEntryDisabler.USER
+            registry.async_update_entity(
+                entity.entity_id,
+                device_id=None,
+                area_id=entity.area_id or device.area_id,
+                disabled_by=disabled_by,
+            )
+        if not er.async_entries_for_device(
+            registry, device.id, include_disabled_entities=True
+        ):
             devices.async_update_device(device.id, remove_config_entry_id=entry_id)
 
 

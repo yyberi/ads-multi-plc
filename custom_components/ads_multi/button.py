@@ -1,4 +1,4 @@
-"""Write-only PLC commands attached to a light device."""
+"""Write-only PLC commands attached to a light profile."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .entity_profiles import light_extra_key, light_extras
-from .helpers import entity_unique_id, light_device_info
+from .helpers import entity_unique_id
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -33,7 +33,7 @@ async def async_setup_entry(
 class AdsLightButton(CoordinatorEntity, ButtonEntity):
     """Send a request to the PLC, which acknowledges it by clearing the bit."""
 
-    _attr_has_entity_name = True
+    _attr_has_entity_name = False
 
     def __init__(
         self,
@@ -44,11 +44,10 @@ class AdsLightButton(CoordinatorEntity, ButtonEntity):
     ) -> None:
         """Bind this command to its parent light."""
         super().__init__(coordinator)
-        self._attr_device_info = light_device_info(entry_id, profile)
         self._attr_unique_id = entity_unique_id(
             entry_id, light_extra_key(profile, command), "button"
         )
-        self._attr_name = command["friendly_name"]
+        self._attr_name = f"{profile['name']} {command['friendly_name']}"
         self._symbol = command["name"]
 
     async def async_press(self) -> None:

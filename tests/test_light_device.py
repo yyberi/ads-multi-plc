@@ -1,4 +1,4 @@
-"""Exercise light devices with real Home Assistant platforms and simulated ADS I/O."""
+"""Exercise light profiles with real Home Assistant platforms and simulated ADS I/O."""
 
 import json
 import unittest
@@ -140,7 +140,70 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.hass.states.get("light.hall").attributes["rgb_color"], (10, 0, 255)
         )
 
-    async def test_edit_preserves_device_and_removes_only_retired_entities(self):
+    def assert_only_plc_device(self, entry):
+        devices = device_registry.async_entries_for_config_entry(
+            device_registry.async_get(self.hass), entry.entry_id
+        )
+        self.assertEqual(
+            [device.identifiers for device in devices], [{(DOMAIN, entry.entry_id)}]
+        )
+        return devices[0].id
+
+    async def test_reload_detaches_legacy_light_devices_without_recreating_entities(
+        self,
+    ):
+        entry = await self.setup_light(
+            entities=[
+                {
+                    "kind": "sensor",
+                    "friendly_name": "Runtime",
+                    "name": "seconds",
+                    "type": "DWORD",
+                },
+                {
+                    "kind": "button",
+                    "friendly_name": "Reset",
+                    "name": "resetTime",
+                    "type": "BOOL",
+                },
+            ]
+        )
+        plc_id = self.assert_only_plc_device(entry)
+        devices = device_registry.async_get(self.hass)
+        registry = entity_registry.async_get(self.hass)
+        await self.hass.config_entries.async_unload(entry.entry_id)
+        legacy = devices.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, registry.async_get("light.hall").unique_id)},
+            name="Hall",
+        )
+        devices.async_update_device(legacy.id, area_id="downstairs")
+        registry.async_update_entity(
+            "light.hall", new_entity_id="light.front_door", name="Front door"
+        )
+        registry.async_update_entity("sensor.hall_runtime", area_id="hallway")
+        registry.async_update_entity(
+            "button.hall_reset", disabled_by=entity_registry.RegistryEntryDisabler.USER
+        )
+        original = {}
+        for key in ("light.front_door", "sensor.hall_runtime", "button.hall_reset"):
+            original[key] = registry.async_update_entity(key, device_id=legacy.id)
+        self.assertTrue(await self.hass.config_entries.async_setup(entry.entry_id))
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.assert_only_plc_device(entry), plc_id)
+        for key, previous in original.items():
+            current = registry.async_get(key)
+            self.assertEqual(current.id, previous.id)
+            self.assertEqual(current.unique_id, previous.unique_id)
+            self.assertIsNone(current.device_id)
+        self.assertEqual(registry.async_get("light.front_door").name, "Front door")
+        self.assertEqual(registry.async_get("light.front_door").area_id, "downstairs")
+        self.assertEqual(registry.async_get("sensor.hall_runtime").area_id, "hallway")
+        self.assertTrue(registry.async_get("button.hall_reset").disabled)
+        self.assertEqual(self.hass.states.get("light.front_door").state, "on")
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_edit_preserves_entities_and_removes_only_retired_entities(self):
         sensor = {
             "kind": "sensor",
             "friendly_name": "Runtime",
@@ -156,7 +219,7 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         }
         entry = await self.setup_light(entities=[sensor, reset])
         registry = entity_registry.async_get(self.hass)
-        device_id = registry.async_get("light.hall").device_id
+        plc_id = self.assert_only_plc_device(entry)
         runtime = registry.async_get("sensor.hall_runtime")
         profile = {
             **entry.options["device_profiles"][0],
@@ -168,10 +231,11 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.hass.async_block_till_done()
         self.assertIsNone(registry.async_get("button.hall_reset"))
-        self.assertEqual(registry.async_get("light.hall").device_id, device_id)
+        self.assertEqual(self.assert_only_plc_device(entry), plc_id)
         self.assertEqual(registry.async_get("sensor.hall_runtime").id, runtime.id)
         self.assertEqual(
-            device_registry.async_get(self.hass).async_get(device_id).name, "Entrance"
+            self.hass.states.get("sensor.hall_runtime").attributes["friendly_name"],
+            "Entrance Hours on",
         )
         self.assertEqual(self.hass.states.get("sensor.hall_runtime").state, "7200")
         self.plc.write_by_name.assert_not_called()
@@ -209,26 +273,24 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         registry = entity_registry.async_get(self.hass)
-        light = registry.async_get("light.hall")
+        plc_id = self.assert_only_plc_device(entry)
         self.assertEqual(
             self.hass.states.get("light.hall").attributes["supported_color_modes"],
             ["onoff"],
         )
-        self.assertIsNotNone(light.device_id)
+        for entity_id in (
+            "light.hall",
+            "sensor.hall_runtime",
+            "sensor.hall_cycles",
+            "button.hall_reset_runtime",
+            "button.hall_reset_cycles",
+        ):
+            self.assertIsNone(registry.async_get(entity_id).device_id)
         self.assertEqual(
-            {
-                entity.entity_id
-                for entity in entity_registry.async_entries_for_device(
-                    registry, light.device_id
-                )
-            },
-            {
-                "light.hall",
-                "sensor.hall_runtime",
-                "sensor.hall_cycles",
-                "button.hall_reset_runtime",
-                "button.hall_reset_cycles",
-            },
+            self.hass.states.get("button.hall_reset_cycles").attributes[
+                "friendly_name"
+            ],
+            "Hall Reset cycles",
         )
         runtime = self.hass.states.get("sensor.hall_runtime")
         self.assertEqual(runtime.attributes["device_class"], "duration")
@@ -263,9 +325,7 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             entry, options={"device_profiles": []}
         )
         await self.hass.async_block_till_done()
-        self.assertFalse(
-            entity_registry.async_entries_for_device(registry, light.device_id)
-        )
-        self.assertIsNone(
-            device_registry.async_get(self.hass).async_get(light.device_id)
-        )
+        self.assertEqual(self.assert_only_plc_device(entry), plc_id)
+        self.assertIsNone(registry.async_get("light.hall"))
+        self.assertIsNone(registry.async_get("button.hall_reset_cycles"))
+        self.assertIsNone(registry.async_get("sensor.hall_runtime"))

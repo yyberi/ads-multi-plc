@@ -28,7 +28,7 @@ from .const import (
     DOMAIN,
 )
 from .entity_profiles import light_extra_key, light_extras
-from .helpers import entity_unique_id, light_device_info
+from .helpers import entity_unique_id
 from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
 if TYPE_CHECKING:
@@ -115,8 +115,7 @@ class AdsPlcSensor(CoordinatorEntity, SensorEntity):
         self._attr_native_unit_of_measurement = variable.get("unit") or None
 
         if light:
-            self._attr_has_entity_name = True
-            self._attr_device_info = light_device_info(entry.entry_id, light)
+            self._attr_name = f"{light['name']} {friendly}"
             if (
                 self._attr_native_unit_of_measurement
                 in VARIABLE_DEVICE_CLASSES["sensor"]["duration"]

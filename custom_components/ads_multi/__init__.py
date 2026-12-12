@@ -43,7 +43,7 @@ from .helpers import (
     resolve_local_ip,
     sender_ams_from_ip,
 )
-from .managed_entities import remove_retired_lights
+from .managed_entities import detach_legacy_light_devices, remove_retired_lights
 from .panel import async_register_symbol_panel
 from .settings import async_export_settings_to_yaml, async_register_settings_services
 
@@ -94,6 +94,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     await async_register_settings_services(hass)
 
+    detach_legacy_light_devices(hass, entry.entry_id)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     plc_name = entry.data[CONF_PLC_NAME]

@@ -28,7 +28,7 @@ from .const import (
     PROFILE_TYPE_LIGHT,
 )
 from .entity_profiles import get_profiles_by_type, slugify_profile_id
-from .helpers import entity_unique_id, light_device_info
+from .helpers import entity_unique_id
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -84,7 +84,6 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
         unique_slug = slugify_profile_id(profile_id)
         self._attr_unique_id = entity_unique_id(entry.entry_id, unique_slug, "light")
         self._attr_name = profile_name
-        self._attr_device_info = light_device_info(entry.entry_id, profile)
         self._rgb = [profile[key] for key in LIGHT_RGB_KEYS if key in profile]
         modes = set()
         if self._color_temp:

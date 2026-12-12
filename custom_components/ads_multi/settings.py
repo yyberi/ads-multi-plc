@@ -20,7 +20,6 @@ from .ads_connection import (
     ADS_TYPES,
     INTEGER_BOUNDS,
     NUMERIC_BOUNDS,
-    validate_numeric_range,
 )
 from .const import (
     CONF_AMS_NET_ID,
@@ -28,8 +27,8 @@ from .const import (
     CONF_ENABLE_ROUTE,
     CONF_IP_ADDRESS,
     CONF_IP_PORT,
+    CONF_LIGHT_TEMPLATES,
     CONF_PLC_NAME,
-    CONF_PROFILE_TYPE,
     CONF_ROUTE_HOST,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
@@ -39,14 +38,7 @@ from .const import (
     CONF_VARIABLES,
     DEFAULT_SETTINGS_FILE,
     DOMAIN,
-    LIGHT_KEY_BRIGHTNESS,
-    LIGHT_KEY_COLOR_TEMP,
-    LIGHT_KEY_ON_OFF,
-    PROFILE_KEY_MAX,
-    PROFILE_KEY_MIN,
     PROFILE_KEY_NAME,
-    PROFILE_KEY_TYPE,
-    PROFILE_TYPE_LIGHT,
     SERVICE_EXPORT_SETTINGS,
     SERVICE_FIELD_FILE_PATH,
     SERVICE_FIELD_OVERWRITE_EXISTING,
@@ -63,6 +55,7 @@ from .helpers import (
     is_ams_net_id,
     normalize_variables,
 )
+from .light_profiles import validate_light_profile, validate_light_templates
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -104,6 +97,7 @@ _PLC_PAYLOAD_SCHEMA = vol.Schema(
         ),
         vol.Optional(CONF_VARIABLES, default=list): [_VARIABLE_SCHEMA],
         vol.Optional(CONF_DEVICE_PROFILES, default=list): [dict],
+        vol.Optional(CONF_LIGHT_TEMPLATES, default=list): [dict],
         vol.Optional(CONF_ENABLE_ROUTE, default=False): cv.boolean,
         vol.Optional(CONF_ROUTE_HOST): vol.All(str, vol.Strip),
         vol.Optional(CONF_ROUTE_NAME, default=""): str,
@@ -211,6 +205,7 @@ def _entry_to_export_payload(entry: ConfigEntry) -> dict[str, Any]:
         CONF_DEVICE_PROFILES: ensure_profile_ids(
             effective_option(entry, CONF_DEVICE_PROFILES, [])
         ),
+        CONF_LIGHT_TEMPLATES: effective_option(entry, CONF_LIGHT_TEMPLATES, []),
         CONF_ENABLE_ROUTE: bool(
             effective_option(entry, CONF_ENABLE_ROUTE, default=False)
         ),
@@ -244,6 +239,7 @@ def _build_entry_options_from_payload(payload: dict[str, Any]) -> dict[str, Any]
         for key in (
             CONF_VARIABLES,
             CONF_DEVICE_PROFILES,
+            CONF_LIGHT_TEMPLATES,
             CONF_ENABLE_ROUTE,
             CONF_ROUTE_NAME,
             CONF_ROUTE_HOST,
@@ -271,53 +267,15 @@ def _validate_variable_limits(variable: dict[str, Any]) -> None:
         raise ValueError(msg)
 
 
-def _validate_light_profile(profile: dict[str, Any]) -> dict[str, Any]:
-    light = vol.Schema(
-        {
-            vol.Required(CONF_PROFILE_TYPE): vol.All(
-                str, vol.Lower, PROFILE_TYPE_LIGHT
-            ),
-            vol.Required(PROFILE_KEY_NAME): _NONEMPTY_TEXT,
-            vol.Required(LIGHT_KEY_ON_OFF): vol.Schema(
-                {
-                    vol.Required(PROFILE_KEY_NAME): _NONEMPTY_TEXT,
-                    vol.Optional(PROFILE_KEY_TYPE, default="BOOL"): vol.All(
-                        str, vol.Upper, "BOOL"
-                    ),
-                },
-                extra=vol.ALLOW_EXTRA,
-            ),
-            vol.Optional(LIGHT_KEY_BRIGHTNESS): dict,
-            vol.Optional(LIGHT_KEY_COLOR_TEMP): dict,
-        },
-        extra=vol.ALLOW_EXTRA,
-    )(profile)
-
-    for key, default_min, default_max in (
-        (LIGHT_KEY_BRIGHTNESS, 0, 100),
-        (LIGHT_KEY_COLOR_TEMP, 2700, 6500),
-    ):
-        if key in light:
-            point = vol.Schema(
-                {
-                    vol.Required(PROFILE_KEY_NAME): _NONEMPTY_TEXT,
-                    vol.Optional(PROFILE_KEY_TYPE, default="INT"): vol.All(
-                        str, vol.Upper, vol.In(NUMERIC_BOUNDS)
-                    ),
-                    vol.Optional(PROFILE_KEY_MIN, default=default_min): vol.Coerce(
-                        float
-                    ),
-                    vol.Optional(PROFILE_KEY_MAX, default=default_max): vol.Coerce(
-                        float
-                    ),
-                },
-                extra=vol.ALLOW_EXTRA,
-            )(light[key])
-            validate_numeric_range(
-                point[PROFILE_KEY_TYPE], point[PROFILE_KEY_MIN], point[PROFILE_KEY_MAX]
-            )
-            light[key] = point
-    return light
+def validate_variables(variables: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize variable settings and validate the same rules for all editors."""
+    validated = [_VARIABLE_SCHEMA(variable) for variable in variables]
+    if len({variable["name"] for variable in validated}) != len(validated):
+        msg = "PLC variable names must be unique"
+        raise ValueError(msg)
+    for variable in validated:
+        _validate_variable_limits(variable)
+    return normalize_variables(validated)
 
 
 def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
@@ -328,15 +286,9 @@ def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
     ):
         msg = "The PLC or sender AMS Net ID is invalid"
         raise ValueError(msg)
-    variables = payload[CONF_VARIABLES]
-    if len({variable["name"] for variable in variables}) != len(variables):
-        msg = "PLC variable names must be unique"
-        raise ValueError(msg)
-    for variable in variables:
-        _validate_variable_limits(variable)
-    payload[CONF_VARIABLES] = normalize_variables(variables)
+    payload[CONF_VARIABLES] = validate_variables(payload[CONF_VARIABLES])
     profiles = [
-        _validate_light_profile(profile) for profile in payload[CONF_DEVICE_PROFILES]
+        validate_light_profile(profile) for profile in payload[CONF_DEVICE_PROFILES]
     ]
     if len({profile[PROFILE_KEY_NAME].lower() for profile in profiles}) != len(
         profiles
@@ -344,6 +296,9 @@ def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
         msg = "Light profile names must be unique"
         raise ValueError(msg)
     payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(profiles)
+    payload[CONF_LIGHT_TEMPLATES] = validate_light_templates(
+        payload[CONF_LIGHT_TEMPLATES]
+    )
     return payload
 
 

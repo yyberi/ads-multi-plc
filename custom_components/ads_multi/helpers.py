@@ -26,6 +26,17 @@ RELOADING_FROM_SETTINGS: ContextVar[str | None] = ContextVar(
 AMS_NET_ID_OCTETS = 6
 MAX_OCTET_DIGITS = 3
 MAX_OCTET_VALUE = 255
+_ENTITY_SUFFIXES = {
+    "binary_sensor": "_bs",
+    "light": "_light",
+    "number": "_num",
+    "switch": "_sw",
+}
+
+
+def entity_unique_id(entry_id: str, key: str, platform: str) -> str:
+    """Build the existing registry ID for one configured PLC entity."""
+    return f"{DOMAIN}_{entry_id}_{key}{_ENTITY_SUFFIXES.get(platform, '')}"
 
 
 def domain_state(hass: HomeAssistant) -> dict[str, Any]:

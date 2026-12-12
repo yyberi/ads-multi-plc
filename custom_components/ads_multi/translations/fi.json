@@ -55,10 +55,23 @@
           "name": "Muuttujan nimi",
           "type": "Tyyppi",
           "friendly_name": "Näyttönimi",
-          "unit": "Yksikkö",
-          "device_class": "Device class",
           "writable": "Kirjoitettava",
           "async_read": "Asynkroninen luenta (ADS notification)"
+        },
+        "description": "Valitse PLC-symboli tai kirjoita sen koko polku. Valitun symbolin tyyppi tunnistetaan automaattisesti. Laajaa symbolitaulua voi selata PLC Symbol Browser -paneelissa."
+      },
+      "variable_device_class": {
+        "title": "Valitse laiteluokka",
+        "description": "Voit jatkaa myös ilman laiteluokkaa.",
+        "data": {
+          "device_class": "Laiteluokka"
+        }
+      },
+      "variable_unit": {
+        "title": "Määritä yksikkö",
+        "description": "Anna yksikkö, jossa PLC lähettää muuttujan arvon.",
+        "data": {
+          "unit": "Yksikkö"
         }
       },
       "remove_variable": {
@@ -100,15 +113,22 @@
           "profile_name": "Valon nimi",
           "on_off_symbol": "On/off ADS-symboli",
           "on_off_type": "On/off tyyppi",
+          "on_off_feedback_symbol": "Päälle/pois palautesymboli (valinnainen)",
+          "on_off_feedback_type": "Päälle/pois palautesymbolin tyyppi",
           "brightness_symbol": "Himmennys ADS-symboli (valinnainen)",
           "brightness_type": "Himmennyksen tyyppi",
+          "brightness_feedback_symbol": "Kirkkauden palautesymboli (valinnainen)",
+          "brightness_feedback_type": "Kirkkauden palautesymbolin tyyppi",
           "brightness_min": "Himmennyksen minimiarvo",
           "brightness_max": "Himmennyksen maksimiarvo",
           "color_temp_symbol": "Valolämpötilan ADS-symboli (valinnainen)",
           "color_temp_type": "Valolämpötilan tyyppi",
+          "color_temp_feedback_symbol": "Värilämpötilan palautesymboli (valinnainen)",
+          "color_temp_feedback_type": "Värilämpötilan palautesymbolin tyyppi",
           "color_temp_min": "Valolämpötilan minimi (K)",
           "color_temp_max": "Valolämpötilan maksimi (K)"
-        }
+        },
+        "description": "Valitse PLC-symbolit tai kirjoita niiden täydet polut. Kun palautesymboli on tyhjä, tila luetaan komentosymbolista."
       },
       "edit_light_select": {
         "title": "Valitse muokattava valo",
@@ -122,15 +142,22 @@
           "profile_name": "Valon nimi",
           "on_off_symbol": "On/off ADS-symboli",
           "on_off_type": "On/off tyyppi",
+          "on_off_feedback_symbol": "Päälle/pois palautesymboli (valinnainen)",
+          "on_off_feedback_type": "Päälle/pois palautesymbolin tyyppi",
           "brightness_symbol": "Himmennys ADS-symboli (valinnainen)",
           "brightness_type": "Himmennyksen tyyppi",
+          "brightness_feedback_symbol": "Kirkkauden palautesymboli (valinnainen)",
+          "brightness_feedback_type": "Kirkkauden palautesymbolin tyyppi",
           "brightness_min": "Himmennyksen minimiarvo",
           "brightness_max": "Himmennyksen maksimiarvo",
           "color_temp_symbol": "Valolämpötilan ADS-symboli (valinnainen)",
           "color_temp_type": "Valolämpötilan tyyppi",
+          "color_temp_feedback_symbol": "Värilämpötilan palautesymboli (valinnainen)",
+          "color_temp_feedback_type": "Värilämpötilan palautesymbolin tyyppi",
           "color_temp_min": "Valolämpötilan minimi (K)",
           "color_temp_max": "Valolämpötilan maksimi (K)"
-        }
+        },
+        "description": "Valitse PLC-symbolit tai kirjoita niiden täydet polut. Kun palautesymboli on tyhjä, tila luetaan komentosymbolista."
       },
       "remove_light": {
         "title": "Poista valo",
@@ -140,7 +167,8 @@
       }
     },
     "abort": {
-      "route_settings_saved": "Reittiasetukset tallennettiin."
+      "route_settings_saved": "Reittiasetukset tallennettiin.",
+      "configuration_changed": "Asetukset muuttuivat toisessa näkymässä. Avaa lomake uudelleen."
     },
     "error": {
       "variable_exists": "Samanniminen muuttuja on jo olemassa.",
@@ -151,7 +179,9 @@
       "light_name_required": "Valon nimi on pakollinen.",
       "light_on_off_required": "On/off ADS-symboli on pakollinen.",
       "export_failed": "Asetusten vienti epäonnistui.",
-      "import_failed": "Asetusten palautus epäonnistui."
+      "import_failed": "Asetusten palautus epäonnistui.",
+      "unsupported_symbol_type": "PLC-symbolin tyyppi ei sovi tähän kenttään.",
+      "command_required": "Anna komentosymboli, kun käytät erillistä palautetta."
     }
   }
 }

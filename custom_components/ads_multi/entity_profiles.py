@@ -8,6 +8,7 @@ from typing import Any
 
 from .const import (
     CONF_PROFILE_TYPE,
+    LIGHT_KEY_FEEDBACK,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
     PROFILE_KEY_TYPE,
@@ -89,8 +90,9 @@ def collect_profile_points(profiles: list[dict[str, Any]]) -> list[dict[str, str
         for section in profile.values():
             if not isinstance(section, dict):
                 continue
-            point_name = section.get(PROFILE_KEY_NAME)
-            point_type = section.get(PROFILE_KEY_TYPE)
+            signal = section.get(LIGHT_KEY_FEEDBACK, section)
+            point_name = signal.get(PROFILE_KEY_NAME)
+            point_type = signal.get(PROFILE_KEY_TYPE)
             if not point_name or not point_type:
                 continue
             key = (str(point_name), str(point_type).upper())

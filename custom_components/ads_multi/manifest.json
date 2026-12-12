@@ -1,6 +1,7 @@
 {
   "domain": "ads_multi",
   "name": "Beckhoff ADS (Multi-PLC)",
+  "after_dependencies": ["frontend", "http"],
   "codeowners": [
     "@yyberi"
   ],

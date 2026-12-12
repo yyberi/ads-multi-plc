@@ -17,7 +17,7 @@ from homeassistant.helpers.config_validation import custom_serializer
 from voluptuous_serialize import convert
 
 from custom_components import ads_multi
-from custom_components.ads_multi import config_flow, light
+from custom_components.ads_multi import config_flow, light, panel
 from custom_components.ads_multi.const import CONFIG_ENTRY_MINOR_VERSION, DOMAIN
 from custom_components.ads_multi.settings import (
     async_export_settings_to_yaml,
@@ -214,6 +214,138 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
             self.connect.call_args.args[3]["route_password"], UPDATED_PASSWORD
         )
         self.assertNotIn("route_password", entry.options)
+
+    async def test_manager_add_plc_runs_the_native_flow_and_removes_failed_attempts(
+        self,
+    ):
+        await self.start_hass()
+        manager = self.hass.config_entries.flow
+        fields = {
+            key: value for key, value in PLC_SETTINGS.items() if key != "sender_ams"
+        }
+        fields.update(
+            route_password=UPDATED_PASSWORD,
+            route_host=" 192.0.2.20 ",
+            route_name="manager-test",
+        )
+
+        async def submit(plc, *, admin=True):
+            response = self.hass.loop.create_future()
+            connection = SimpleNamespace(
+                user=SimpleNamespace(is_admin=admin),
+                send_result=lambda _, content: response.set_result(content),
+                async_handle_exception=lambda _, error: response.set_exception(error),
+            )
+            panel._add_plc(self.hass, connection, {"id": 1, "plc": plc})
+            return await asyncio.wait_for(response, timeout=1)
+
+        with (
+            patch.object(
+                config_flow, "resolve_sender_ams", return_value="192.0.2.20.1.1"
+            ),
+            patch.object(
+                config_flow, "test_connection", side_effect=[False, True, True]
+            ) as probe,
+        ):
+            with self.assertRaises(Unauthorized):
+                await submit(fields, admin=False)
+            invalid_port = await submit({**fields, "ip_port": "65536"})
+            self.assertEqual(
+                invalid_port["errors"], {"base": "invalid_connection_fields"}
+            )
+            invalid_ams = await submit({**fields, "ams_net_id": "invalid"})
+            self.assertEqual(
+                invalid_ams["errors"], {"ams_net_id": "invalid_ams_net_id"}
+            )
+            probe.assert_not_called()
+            self.assertEqual(manager.async_progress_by_handler(DOMAIN), [])
+
+            unavailable = await submit(fields)
+            self.assertEqual(unavailable["errors"], {"base": "cannot_connect"})
+            self.assertEqual(manager.async_progress_by_handler(DOMAIN), [])
+            self.assertFalse(self.hass.config_entries.async_entries(DOMAIN))
+
+            created = await submit(fields)
+            [entry] = self.hass.config_entries.async_entries(DOMAIN)
+            self.assertEqual(created, {"entry_id": entry.entry_id})
+            self.assertEqual(entry.data["route_password"], UPDATED_PASSWORD)
+            self.assertEqual(entry.data["route_host"], "192.0.2.20")
+            self.assertEqual(probe.call_args.args[2], 851)
+            self.assertEqual(
+                probe.call_args.args[3]["route_password"], UPDATED_PASSWORD
+            )
+            self.assertEqual(probe.call_args.args[3]["route_name"], "manager-test")
+
+            duplicate = await submit(fields)
+            self.assertEqual(duplicate["errors"], {"base": "already_configured"})
+            self.assertEqual(self.hass.config_entries.async_entries(DOMAIN), [entry])
+            self.assertEqual(manager.async_progress_by_handler(DOMAIN), [])
+
+    async def test_manager_removes_plc_and_allows_adding_same_ams_id(self):
+        await self.start_hass()
+        original = self.make_entry()
+        other = self.make_entry(
+            {"ams_net_id": "192.0.2.11.1.1", "ip_address": "192.0.2.11"}
+        )
+        await self.hass.config_entries.async_add(original)
+        await self.hass.config_entries.async_add(other)
+        automatic_backup = self.config_dir / "ads_multi_settings.yaml"
+        manual_backup = await async_export_settings_to_yaml(
+            self.hass, "manual-backup.yaml"
+        )
+        before = manual_backup.read_text()
+        registry = entity_registry.async_get(self.hass)
+        original_sensor = registry.async_get_or_create(
+            "sensor", DOMAIN, "original", config_entry=original
+        )
+        other_sensor = registry.async_get_or_create(
+            "sensor", DOMAIN, "other", config_entry=other
+        )
+
+        async def call(handler, fields, *, admin=True):
+            response = self.hass.loop.create_future()
+            connection = SimpleNamespace(
+                user=SimpleNamespace(is_admin=admin),
+                send_result=lambda _, content: response.set_result(content),
+                async_handle_exception=lambda _, error: response.set_exception(error),
+            )
+            handler(self.hass, connection, {"id": 1, **fields})
+            return await asyncio.wait_for(response, timeout=1)
+
+        remove = {"entry_id": original.entry_id}
+        with self.assertRaises(Unauthorized):
+            await call(panel._remove_plc, remove, admin=False)
+        self.assertIn(original.entry_id, self.hass.data[DOMAIN])
+        self.assertEqual(
+            await call(panel._remove_plc, remove),
+            {"require_restart": False, "backup_updated": True},
+        )
+        self.assertIsNone(self.hass.config_entries.async_get_entry(original.entry_id))
+        self.assertNotIn(original.entry_id, self.hass.data[DOMAIN])
+        self.connect.return_value.close.assert_called_once()
+        self.assertIsNone(registry.async_get(original_sensor.entity_id))
+        self.assertIsNotNone(registry.async_get(other_sensor.entity_id))
+        snapshot = yaml.safe_load(automatic_backup.read_text())
+        self.assertEqual(
+            [entry["ams_net_id"] for entry in snapshot["entries"]],
+            [other.unique_id],
+        )
+        self.assertEqual(manual_backup.read_text(), before)
+
+        fields = {
+            key: value for key, value in PLC_SETTINGS.items() if key != "sender_ams"
+        }
+        with (
+            patch.object(
+                config_flow, "resolve_sender_ams", return_value="192.0.2.20.1.1"
+            ),
+            patch.object(config_flow, "test_connection", return_value=True),
+        ):
+            result = await call(panel._add_plc, {"plc": fields})
+        replacement = self.hass.config_entries.async_get_entry(result["entry_id"])
+        self.assertEqual(replacement.unique_id, original.unique_id)
+        self.assertNotEqual(replacement.entry_id, original.entry_id)
+        self.assertIs(self.hass.config_entries.async_get_entry(other.entry_id), other)
 
     async def test_route_form_retains_replaces_and_clears_the_password(self):
         await self.start_hass()

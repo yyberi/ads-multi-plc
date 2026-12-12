@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.binary_sensor import BinarySensorEntity
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+)
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import ATTR_AMS_NET_ID, ATTR_PLC_NAME, ATTR_VAR_NAME, ATTR_VAR_TYPE, DOMAIN
+from .helpers import entity_unique_id
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -52,8 +57,14 @@ class AdsPlcBinarySensor(CoordinatorEntity, BinarySensorEntity):
         var_name: str = variable["name"]
         friendly: str = variable.get("friendly_name") or var_name
 
-        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{var_name}_bs"
+        self._attr_unique_id = entity_unique_id(
+            entry.entry_id, var_name, "binary_sensor"
+        )
         self._attr_name = friendly
+        with suppress(ValueError):
+            self._attr_device_class = BinarySensorDeviceClass(
+                variable.get("device_class", "")
+            )
 
     @property
     def is_on(self) -> bool | None:

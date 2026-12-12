@@ -1,0 +1,613 @@
+"""Verify symbol discovery, configuration mappings, and panel permissions."""
+
+import asyncio
+import struct
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pyads
+from homeassistant import loader
+from homeassistant.components.frontend import DATA_PANELS
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import entity_registry as er
+from pyads.symbol import AdsSymbol
+
+from custom_components.ads_multi import async_setup
+from custom_components.ads_multi.config_flow import AdsMultiOptionsFlow
+from custom_components.ads_multi.const import DOMAIN
+from custom_components.ads_multi.coordinator import AdsPlcCoordinator
+from custom_components.ads_multi.helpers import entity_unique_id
+from custom_components.ads_multi.light import AdsPlcLight
+from custom_components.ads_multi.panel import _frontend_version
+from custom_components.ads_multi.settings import (
+    _entry_to_export_payload,
+    _validate_import_payload,
+)
+from custom_components.ads_multi.symbols import PlcSymbol, read_symbol_catalog
+
+
+def type_entry(name, kind="", *, children=(), dimensions=()):
+    """Encode the fixed ADS data-type header and the variable-length fields."""
+    data = b"\0".join((name.encode(), kind.encode(), b"", b""))
+    data += b"".join(struct.pack("<iI", *bounds) for bounds in dimensions)
+    data += b"".join(children)
+    return (
+        struct.pack(
+            "<8I5H",
+            42 + len(data),
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            len(name),
+            len(kind),
+            0,
+            len(dimensions),
+            len(children),
+        )
+        + data
+    )
+
+
+def ads_symbol(plc, name, symbol_type):
+    """Create the same pyads object that a symbol upload returns."""
+    return AdsSymbol(
+        plc=plc, name=name, index_group=0x4020, index_offset=0, symbol_type=symbol_type
+    )
+
+
+class SymbolDiscoveryTests(unittest.TestCase):
+    def test_frontend_version_changes_when_a_dependency_changes(self):
+        assets = Path(self.enterContext(TemporaryDirectory()))
+        (assets / "plc-symbol-browser.js").write_text('import "./strings.js";')
+        (assets / "strings.js").write_text('export const label = "old";')
+        version = _frontend_version(assets)
+        (assets / "strings.js").write_text('export const label = "new";')
+        self.assertNotEqual(_frontend_version(assets), version)
+
+    def test_expands_arrays_even_when_plc_only_uploads_parent_symbols(self):
+        data_types = type_entry(
+            "ST_Light",
+            children=(
+                type_entry("command", "BOOL"),
+                type_entry("feedback", "BOOL"),
+            ),
+        )
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "GVL.Lights", "ARRAY [-1..0,3..4] OF ST_Light"),
+            ads_symbol(plc, "GVL.Lights[-1,3].feedback", "BYTE"),
+        ]
+        plc.read.side_effect = [
+            struct.pack("<6I", 2, 0, 1, len(data_types), 0, 0),
+            data_types,
+        ]
+        catalog = read_symbol_catalog(plc)
+        self.assertEqual(catalog.symbols["GVL.Lights[-1,3]"].type, "ST_Light")
+        self.assertEqual(
+            catalog.symbols["GVL.Lights[0,4].command"].supported_type, "BOOL"
+        )
+        self.assertEqual(
+            catalog.symbols["GVL.Lights[-1,3].feedback"].supported_type, "BYTE"
+        )
+        self.assertFalse(catalog.limited)
+
+    def test_scalar_aliases_preserve_declarations_and_resolve_for_forms(self):
+        types = (
+            type_entry("T_LEVEL", "BYTE"),
+            type_entry("T_DIMMER", "t_level"),
+            type_entry("T_LABEL", "STRING(40)"),
+            type_entry("ST_Light", children=(type_entry("level", "T_DIMMER"),)),
+        )
+        data = b"".join(types)
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "GVL.Level", "T_LEVEL"),
+            ads_symbol(plc, "GVL.Lights", "ARRAY [1..2] OF ST_Light"),
+            ads_symbol(plc, "GVL.Lights[2].level", "INT"),
+            ads_symbol(plc, "GVL.Label", "T_LABEL"),
+        ]
+        plc.read.side_effect = [
+            struct.pack("<6I", 4, 0, len(types), len(data), 0, 0),
+            data,
+        ]
+        symbols = read_symbol_catalog(plc).symbols
+        self.assertEqual(symbols["GVL.Level"].type, "T_LEVEL")
+        self.assertEqual(symbols["GVL.Level"].supported_type, "BYTE")
+        self.assertEqual(symbols["GVL.Lights[1].level"].type, "T_DIMMER")
+        self.assertEqual(symbols["GVL.Lights[1].level"].supported_type, "BYTE")
+        self.assertEqual(symbols["GVL.Lights[2].level"].supported_type, "INT")
+        self.assertEqual(symbols["GVL.Label"].supported_type, "STRING")
+        self.assertIsNone(symbols["GVL.Lights[1]"].supported_type)
+
+        schema = AdsMultiOptionsFlow._variable_form_schema(symbols)
+        options = schema.schema["name"].config["options"]
+        self.assertIn("GVL.Level", {item["value"] for item in options})
+        values = {"name": "GVL.Level", "type": "BOOL"}
+        errors = {}
+        AdsMultiOptionsFlow._apply_catalog_type(
+            values, symbols, ("name", "type"), ("BOOL", "BYTE"), errors
+        )
+        self.assertEqual(errors, {})
+        self.assertEqual(values["type"], "BYTE")
+
+    def test_array_and_unresolved_aliases_are_not_selectable_as_scalars(self):
+        types = (
+            type_entry("T_LEVELS", "BYTE", dimensions=((1, 2),)),
+            type_entry("ST_Light", children=(type_entry("levels", "T_LEVELS"),)),
+            type_entry("T_UNKNOWN", "MISSING"),
+            type_entry("T_LOOP", "T_OTHER"),
+            type_entry("T_OTHER", "T_LOOP"),
+        )
+        data = b"".join(types)
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "GVL.Light", "ST_Light"),
+            ads_symbol(plc, "GVL.Unknown", "T_UNKNOWN"),
+            ads_symbol(plc, "GVL.Loop", "T_LOOP"),
+        ]
+        plc.read.side_effect = [
+            struct.pack("<6I", 3, 0, len(types), len(data), 0, 0),
+            data,
+        ]
+        catalog = read_symbol_catalog(plc)
+        self.assertIsNone(catalog.symbols["GVL.Light.levels"].supported_type)
+        self.assertEqual(catalog.symbols["GVL.Light.levels[1]"].supported_type, "BYTE")
+        self.assertIsNone(catalog.symbols["GVL.Unknown"].supported_type)
+        self.assertIsNone(catalog.symbols["GVL.Loop"].supported_type)
+        self.assertTrue(catalog.limited)
+
+    def test_symbol_upload_remains_usable_without_data_type_table(self):
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "GVL.Lights", "ARRAY [1..50000] OF ST_Light"),
+            ads_symbol(plc, "GVL.Existing", "BOOL"),
+        ]
+        plc.read.side_effect = pyads.ADSError(1793)
+        catalog = read_symbol_catalog(plc)
+        self.assertTrue(catalog.limited)
+        self.assertEqual(list(catalog.symbols), ["GVL.Lights", "GVL.Existing"])
+
+    def test_options_form_infers_known_types_and_accepts_manual_paths(self):
+        symbols = {
+            "GVL.Level": PlcSymbol("GVL.Level", "BYTE"),
+            "GVL.State": PlcSymbol("GVL.State", "BOOL"),
+        }
+        schema = AdsMultiOptionsFlow._light_form_schema(symbols)
+        data = schema(
+            {
+                "profile_name": "Light",
+                "on_off_symbol": "GVL.Manual",
+                "brightness_symbol": "GVL.Level",
+                "on_off_feedback_symbol": "GVL.State",
+            }
+        )
+        errors = {}
+        values = AdsMultiOptionsFlow._light_catalog_values(data, symbols, errors)
+        self.assertEqual(errors, {})
+        self.assertEqual(values["on_off_symbol"], "GVL.Manual")
+        self.assertEqual(values["brightness_type"], "BYTE")
+        self.assertEqual(values["on_off_feedback_type"], "BOOL")
+
+
+class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = self.enterContext(TemporaryDirectory())
+        self.hass = HomeAssistant(self.directory)
+        await er.async_load(self.hass)
+        self.hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
+        self.hass.config.components.add("frontend")
+        self.entry = SimpleNamespace(
+            entry_id="test_plc",
+            domain=DOMAIN,
+            title="PLC",
+            options={},
+            state=ConfigEntryState.LOADED,
+            pref_disable_new_entities=False,
+            data={
+                "plc_name": "PLC",
+                "ams_net_id": "192.0.2.1.1.1",
+                "ip_address": "192.0.2.1",
+            },
+        )
+        self.hass.config_entries = SimpleNamespace(
+            async_get_entry=lambda entry_id: (
+                self.entry if entry_id == self.entry.entry_id else None
+            ),
+            async_entries=lambda domain: [self.entry] if domain == DOMAIN else [],
+            async_get_known_entry=lambda _entry_id: self.entry,
+            async_update_entry=self.update_entry,
+        )
+        await async_setup(self.hass, {})
+
+    async def asyncTearDown(self):
+        await self.hass.async_stop(force=True)
+
+    @staticmethod
+    def update_entry(entry, *, options, data=None):
+        entry.options = options
+        if data is not None:
+            entry.data = data
+
+    def send(self, command, *, admin=True, **fields):
+        handler, schema = self.hass.data["websocket_api"][
+            f"{DOMAIN}/symbol_browser/{command}"
+        ]
+        message = schema(
+            {
+                "id": 1,
+                "type": f"{DOMAIN}/symbol_browser/{command}",
+                "entry_id": self.entry.entry_id,
+                **fields,
+            }
+        )
+        response = self.hass.loop.create_future()
+        connection = SimpleNamespace(
+            user=SimpleNamespace(is_admin=admin),
+            send_result=lambda _, content: response.set_result(content),
+            send_error=lambda _, code, text: response.set_exception(
+                HomeAssistantError(f"{code}: {text}")
+            ),
+            async_handle_exception=lambda _, error: response.set_exception(error),
+        )
+        handler(self.hass, connection, message)
+        return asyncio.wait_for(response, timeout=1)
+
+    async def test_panel_registration_and_api_access(self):
+        panel = self.hass.data[DATA_PANELS]["ads-multi-symbol-browser"]
+        self.assertTrue(panel.require_admin)
+        self.assertEqual(panel.config_panel_domain, DOMAIN)
+        self.assertIsNone(panel.sidebar_title)
+        classes = panel.config["variable_device_classes"]
+        self.assertEqual(set(classes["sensor"]["temperature"]), {"°C", "°F", "K"})
+        self.assertEqual(classes["sensor"]["humidity"], ["%"])
+        self.assertEqual(classes["sensor"]["aqi"], [""])
+        self.assertNotIn("timestamp", classes["sensor"])
+        self.assertEqual(classes["time"], {"duration": ["ms"]})
+        self.assertEqual(classes["binary_sensor"]["door"], [""])
+        self.assertEqual(classes["switch"]["outlet"], [""])
+        paths = self.hass.http.async_register_static_paths.await_args.args[0]
+        self.assertTrue((Path(paths[0].path) / "plc-symbol-browser.js").is_file())
+        custom_panel = panel.config["_panel_custom"]
+        self.assertTrue(paths[0].url_path.endswith("/" + custom_panel["name"]))
+        self.assertEqual(
+            custom_panel["module_url"], paths[0].url_path + "/plc-symbol-browser.js"
+        )
+        with self.assertRaises(Unauthorized):
+            self.send("configuration", admin=False)
+        with self.assertRaises(Unauthorized):
+            self.send(
+                "save_lights",
+                admin=False,
+                revision="ignored",
+                lights=[{"name": "Light"}],
+            )
+
+    async def test_manager_route_settings_keep_replace_and_clear_the_password(self):
+        stored_password = "existing test credential"
+        replacement = " newly entered test credential "
+        self.entry.data.update(
+            route_username="plc-user", route_password=stored_password
+        )
+        self.entry.options = {"light_templates": [], "route_name": "existing"}
+
+        with self.assertRaises(Unauthorized):
+            self.send("route_settings", admin=False)
+        with self.assertRaises(Unauthorized):
+            self.send("save_route_settings", admin=False, route_name="unauthorized")
+        route = await self.send("route_settings")
+        self.assertEqual(route["route_username"], "plc-user")
+        self.assertNotIn("route_password", route)
+        self.assertEqual(route["route_name"], "existing")
+
+        result = await self.send(
+            "save_route_settings",
+            route_username=" changed-user ",
+            route_host=" 192.0.2.20 ",
+            route_password="",
+            enable_route_config=True,
+        )
+        self.assertEqual(result, {"errors": {}})
+        self.assertEqual(self.entry.data["route_password"], stored_password)
+        self.assertEqual(self.entry.data["route_username"], "changed-user")
+        self.assertEqual(self.entry.options["route_host"], "192.0.2.20")
+        self.assertTrue(self.entry.options["enable_route_config"])
+        self.assertIn("light_templates", self.entry.options)
+
+        invalid = await self.send(
+            "save_route_settings", route_password=replacement, clear_route_password=True
+        )
+        self.assertEqual(
+            invalid["errors"], {"clear_route_password": "replace_or_clear_password"}
+        )
+        invalid = await self.send("save_route_settings", route_username="")
+        self.assertEqual(
+            invalid["errors"], {"route_username": "password_without_username"}
+        )
+        self.assertEqual(self.entry.data["route_password"], stored_password)
+
+        result = await self.send("save_route_settings", route_password=replacement)
+        self.assertEqual(result, {"errors": {}})
+        self.assertEqual(self.entry.data["route_password"], replacement)
+        result = await self.send(
+            "save_route_settings", clear_route_password=True, route_username=""
+        )
+        self.assertEqual(result, {"errors": {}})
+        self.assertEqual(self.entry.data["route_password"], "")
+        self.assertEqual(self.entry.data["route_username"], "")
+
+    async def test_native_remove_light_preserves_changes_to_templates(self):
+        light = {
+            "id": "test_light",
+            "name": "Test light",
+            "profile_type": "light",
+            "on_off": {"name": "GVL.On", "type": "BOOL"},
+        }
+        self.entry.options = {"device_profiles": [light]}
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_remove"
+        flow.context = {}
+        await flow.async_step_init()
+        self.entry.options = {
+            **self.entry.options,
+            "light_templates": [{"name": "New template"}],
+        }
+        result = await flow.async_step_remove_light({"light_name": "Test light"})
+        self.assertEqual(result["data"]["device_profiles"], [])
+        self.assertEqual(result["data"]["light_templates"], [{"name": "New template"}])
+
+    async def test_manager_removes_all_entities_for_a_variable_and_keeps_other_items(
+        self,
+    ):
+        registry = er.async_get(self.hass)
+        name = "GVL.Level"
+        baseline = await self.send("configuration")
+        configuration = await self.send(
+            "save_variable",
+            revision=baseline["revision"],
+            variable={"name": name, "type": "BYTE", "writable": True},
+        )
+        self.assertEqual(
+            configuration["entities"][0]["platforms"], ("number", "sensor")
+        )
+        registered = [
+            registry.async_get_or_create(
+                platform,
+                DOMAIN,
+                entity_unique_id(self.entry.entry_id, name, platform),
+                config_entry=self.entry,
+            ).entity_id
+            for platform in ("number", "sensor")
+        ]
+        diagnostic = registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{DOMAIN}_{self.entry.entry_id}_pyads_version",
+            config_entry=self.entry,
+        )
+        removal = {"kind": "variable", "id": name}
+        with self.assertRaises(Unauthorized):
+            self.send(
+                "remove_items",
+                admin=False,
+                revision=configuration["revision"],
+                items=[removal],
+            )
+        with self.assertRaisesRegex(HomeAssistantError, "configuration changed"):
+            await self.send(
+                "remove_items", revision=baseline["revision"], items=[removal]
+            )
+        with self.assertRaisesRegex(HomeAssistantError, "no longer exist"):
+            await self.send(
+                "remove_items",
+                revision=configuration["revision"],
+                items=[removal, {"kind": "light", "id": "missing"}],
+            )
+        self.assertTrue(all(registry.async_get(entity_id) for entity_id in registered))
+
+        updated = await self.send(
+            "remove_items", revision=configuration["revision"], items=[removal]
+        )
+        self.assertEqual(updated["variables"], [])
+        self.assertTrue(
+            all(registry.async_get(entity_id) is None for entity_id in registered)
+        )
+        self.assertIsNotNone(registry.async_get(diagnostic.entity_id))
+
+    async def test_native_add_variable_offers_units_for_the_selected_class(self):
+        loader.async_setup(self.hass)
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_add"
+        flow.context = {}
+        self.hass.data[DOMAIN][self.entry.entry_id] = {
+            "coordinator": SimpleNamespace(
+                async_get_symbol_catalog=AsyncMock(
+                    return_value=SimpleNamespace(
+                        symbols={"GVL.Temp": PlcSymbol("GVL.Temp", "REAL")}
+                    )
+                )
+            )
+        }
+        await flow.async_step_init()
+        classes = await flow.async_step_add_variable(
+            {"name": "GVL.Temp", "type": "BOOL"}
+        )
+        self.assertEqual(classes["step_id"], "variable_device_class")
+        selector = classes["data_schema"].schema["device_class"]
+        self.assertEqual(selector.config["mode"], "dropdown")
+        self.assertIn(
+            "temperature", {item["value"] for item in selector.config["options"]}
+        )
+        units = await flow.async_step_variable_device_class(
+            {"device_class": "temperature"}
+        )
+        self.assertEqual(units["step_id"], "variable_unit")
+        selector = units["data_schema"].schema["unit"]
+        self.assertEqual(selector.config["mode"], "dropdown")
+        self.assertEqual(set(selector.config["options"]), {"°C", "°F", "K"})
+        result = await flow.async_step_variable_unit({"unit": "°C"})
+        self.assertEqual(
+            result["data"]["variables"],
+            [
+                {
+                    "name": "GVL.Temp",
+                    "type": "REAL",
+                    "device_class": "temperature",
+                    "unit": "°C",
+                }
+            ],
+        )
+
+    async def test_manager_template_deletion_keeps_materialized_lights(self):
+        self.entry.options = {
+            "light_templates": [
+                {
+                    "name": "Basic",
+                    "mapping": {"on_off": {"name": "cmd", "type": "BOOL"}},
+                }
+            ],
+            "device_profiles": [
+                {
+                    "name": "Hall",
+                    "id": "hall",
+                    "profile_type": "light",
+                    "on_off": {"name": "GVL.Light.cmd", "type": "BOOL"},
+                }
+            ],
+        }
+        configuration = await self.send("configuration")
+        updated = await self.send(
+            "remove_items",
+            revision=configuration["revision"],
+            items=[{"kind": "template", "id": "Basic"}],
+        )
+        self.assertEqual(updated["templates"], [])
+        self.assertEqual(updated["lights"], configuration["lights"])
+
+    async def test_template_batch_and_feedback_survive_yaml_and_keep_entity_ids(self):
+        original = await self.send("configuration")
+        configuration = await self.send(
+            "save_template",
+            revision=original["revision"],
+            template={
+                "name": "Dimmer",
+                "mapping": {
+                    "on_off": {"name": "cmd", "feedback": {"name": "state"}},
+                    "brightness": {
+                        "name": "level",
+                        "type": "BYTE",
+                        "feedback": {"name": "actual"},
+                    },
+                },
+            },
+        )
+        drafts = [
+            {"name": "Hall", "base": "GVL.Lights[1]"},
+            {
+                "name": "Kitchen",
+                "base": "GVL.Lights[2]",
+                "mapping": {"brightness": None, "on_off": {"name": "GVL.Special"}},
+            },
+        ]
+        configuration = await self.send(
+            "save_lights",
+            revision=configuration["revision"],
+            template="Dimmer",
+            lights=drafts,
+        )
+        self.assertEqual(configuration["saved"], 2)
+        hall, kitchen = configuration["lights"]
+        self.assertEqual(hall["on_off"]["feedback"]["name"], "GVL.Lights[1].state")
+        self.assertEqual(hall["brightness"]["feedback"]["type"], "BYTE")
+        self.assertNotIn("brightness", kitchen)
+        self.assertEqual(kitchen["on_off"]["name"], "GVL.Special")
+        exported = _validate_import_payload(_entry_to_export_payload(self.entry))
+        self.assertEqual(exported["light_templates"], configuration["templates"])
+        self.assertEqual(exported["device_profiles"], configuration["lights"])
+        with self.assertRaisesRegex(HomeAssistantError, "configuration changed"):
+            await self.send(
+                "save_lights", revision=original["revision"], lights=[{"name": "Other"}]
+            )
+        before = self.entry.options
+        with self.assertRaisesRegex(HomeAssistantError, "already exists"):
+            await self.send(
+                "save_lights",
+                revision=configuration["revision"],
+                template="Dimmer",
+                lights=[{"name": "Bedroom", "base": "GVL.More"}, *drafts],
+            )
+        self.assertIs(self.entry.options, before)
+
+        coordinator = SimpleNamespace(
+            data={"GVL.Lights[1].state": True, "GVL.Lights[1].actual": 50},
+            async_write_variable=AsyncMock(),
+        )
+        light = AdsPlcLight(coordinator, hall, self.entry, 0)
+        self.assertTrue(light.is_on)
+        self.assertIn(light.brightness, (127, 128))
+        await light.async_turn_off()
+        coordinator.async_write_variable.assert_awaited_once_with(
+            "GVL.Lights[1].cmd", "BOOL", False
+        )
+        self.assertTrue(light.is_on)
+        points = AdsPlcCoordinator._build_read_points([], [hall, kitchen])
+        self.assertEqual(
+            {point["name"] for point in points},
+            {"GVL.Lights[1].state", "GVL.Lights[1].actual", "GVL.Special"},
+        )
+
+        updated = await self.send(
+            "save_lights",
+            revision=configuration["revision"],
+            lights=[
+                {
+                    "id": hall["id"],
+                    "name": "Entrance",
+                    "mapping": {"on_off": hall["on_off"]},
+                }
+            ],
+        )
+        self.assertEqual(updated["lights"][0]["id"], hall["id"])
+        self.assertEqual(updated["lights"][0]["name"], "Entrance")
+
+    async def test_catalog_cache_and_preview_only_use_selected_published_values(self):
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "GVL.State", "BOOL"),
+            ads_symbol(plc, "GVL.Level", "REAL"),
+        ]
+        plc.read_by_name.side_effect = [True, float("nan")]
+        from datetime import timedelta
+
+        coordinator = AdsPlcCoordinator(
+            self.hass,
+            plc,
+            "PLC",
+            "192.0.2.1.1.1",
+            [],
+            [],
+            timedelta(seconds=30),
+        )
+        self.hass.data[DOMAIN][self.entry.entry_id] = {"coordinator": coordinator}
+        first, second = await asyncio.gather(self.send("symbols"), self.send("symbols"))
+        self.assertEqual(first, second)
+        plc.get_all_symbols.assert_called_once()
+        values = await self.send(
+            "preview", names=["GVL.State", "GVL.Missing", "GVL.Level"]
+        )
+        self.assertEqual(values, {"GVL.State": True, "GVL.Level": None})
+        self.assertEqual(plc.read_by_name.call_count, 2)
+        await self.send("symbols", refresh=True)
+        self.assertEqual(plc.get_all_symbols.call_count, 2)

@@ -43,6 +43,7 @@ from .helpers import (
     resolve_local_ip,
     sender_ams_from_ip,
 )
+from .panel import async_register_symbol_panel
 from .settings import async_export_settings_to_yaml, async_register_settings_services
 
 if TYPE_CHECKING:
@@ -61,6 +62,8 @@ async def async_setup(
     """Alusta integraation domain-tason palvelut."""
     domain_state(hass)
     await async_register_settings_services(hass)
+    if "frontend" in hass.config.components:
+        await async_register_symbol_panel(hass)
     return True
 
 

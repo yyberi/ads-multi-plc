@@ -8,20 +8,31 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import translation
 from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
 
-from .ads_connection import NUMERIC_BOUNDS, test_connection, validate_numeric_range
+from .ads_connection import (
+    ADS_TYPES,
+    NUMERIC_BOUNDS,
+    test_connection,
+    validate_numeric_range,
+)
 from .const import (
+    CLEAR_ROUTE_PASSWORD,
     CONF_AMS_NET_ID,
     CONF_ASYNC_READ,
     CONF_DEVICE_PROFILES,
     CONF_ENABLE_ROUTE,
     CONF_IP_ADDRESS,
     CONF_IP_PORT,
+    CONF_LIGHT_TEMPLATES,
     CONF_PLC_NAME,
     CONF_PROFILE_TYPE,
     CONF_ROUTE_HOST,
@@ -35,8 +46,7 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_SETTINGS_FILE,
     DOMAIN,
-    LIGHT_KEY_BRIGHTNESS,
-    LIGHT_KEY_COLOR_TEMP,
+    LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
     PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
@@ -60,11 +70,15 @@ from .helpers import (
     normalize_variables,
     resolve_sender_ams,
 )
+from .light_profiles import LIGHT_POINT_KEYS, LIGHT_RANGES, validate_light_profile
+from .route_settings import route_settings, update_route_settings
+from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
 if TYPE_CHECKING:
     from homeassistant.data_entry_flow import FlowResult
 
-CLEAR_ROUTE_PASSWORD = "clear_route_password"  # noqa: S105 - Form field name.
+    from .symbols import PlcSymbol
+
 ROUTE_PASSWORD_SELECTOR = TextSelector(
     TextSelectorConfig(type=TextSelectorType.PASSWORD)
 )
@@ -85,38 +99,19 @@ PLC_SCHEMA = vol.Schema(
     }
 )
 
-# Yhden muuttujan lisäyskaavio
+VARIABLE_TYPES = tuple(ADS_TYPES)
+_MAX_SELECTOR_OPTIONS = 3000
 VARIABLE_SCHEMA = vol.Schema(
     {
         vol.Required("name"): str,
-        vol.Required("type"): vol.In(
-            ["BOOL", "BYTE", "WORD", "DWORD", "INT", "DINT", "REAL", "LREAL", "STRING"]
-        ),
+        vol.Required("type"): vol.In(VARIABLE_TYPES),
         vol.Optional("friendly_name", default=""): str,
-        vol.Optional("unit", default=""): str,
-        vol.Optional("device_class", default=""): str,
         vol.Optional("writable", default=False): bool,
         vol.Optional(CONF_ASYNC_READ, default=False): bool,
     }
 )
 
 LIGHT_NUMERIC_TYPES = list(NUMERIC_BOUNDS)
-
-LIGHT_PROFILE_SCHEMA = vol.Schema(
-    {
-        vol.Required("profile_name"): str,
-        vol.Required("on_off_symbol"): str,
-        vol.Optional("on_off_type", default="BOOL"): vol.In(["BOOL"]),
-        vol.Optional("brightness_symbol", default=""): str,
-        vol.Optional("brightness_type", default="INT"): vol.In(LIGHT_NUMERIC_TYPES),
-        vol.Optional("brightness_min", default=0): vol.Coerce(float),
-        vol.Optional("brightness_max", default=100): vol.Coerce(float),
-        vol.Optional("color_temp_symbol", default=""): str,
-        vol.Optional("color_temp_type", default="INT"): vol.In(LIGHT_NUMERIC_TYPES),
-        vol.Optional("color_temp_min", default=2700): vol.Coerce(float),
-        vol.Optional("color_temp_max", default=6500): vol.Coerce(float),
-    }
-)
 
 
 class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -221,6 +216,7 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_DEVICE_PROFILES: ensure_profile_ids(
                 user_input.get(CONF_DEVICE_PROFILES, [])
             ),
+            CONF_LIGHT_TEMPLATES: user_input.get(CONF_LIGHT_TEMPLATES, []),
             CONF_ENABLE_ROUTE: bool(user_input.get(CONF_ENABLE_ROUTE, False)),
             CONF_ROUTE_NAME: str(user_input.get(CONF_ROUTE_NAME, "")),
             CONF_ROUTE_HOST: str(user_input.get(CONF_ROUTE_HOST, "")).strip(),
@@ -257,6 +253,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         self._device_profiles = ensure_profile_ids(
             effective_option(self.config_entry, CONF_DEVICE_PROFILES, []) or []
         )
+        self._initial_variables = list(self._variables)
+        self._initial_profiles = list(self._device_profiles)
 
         names = ", ".join(v["name"] for v in self._variables) or "-"
         lights = (
@@ -295,56 +293,33 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Hallinnoi route-konfiguraatiota."""
         entry = self.config_entry
-        enabled = effective_option(entry, CONF_ENABLE_ROUTE, default=False)
-        route_name = effective_option(entry, CONF_ROUTE_NAME, "")
-        route_host = effective_option(entry, CONF_ROUTE_HOST, "")
-        username = effective_option(entry, CONF_ROUTE_USERNAME, "")
+        settings = route_settings(entry)
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            enabled = user_input.get(CONF_ENABLE_ROUTE, enabled)
-            route_name = user_input.get(CONF_ROUTE_NAME, route_name)
-            route_host = user_input.get(CONF_ROUTE_HOST, route_host).strip()
-            username = user_input.get(CONF_ROUTE_USERNAME, username).strip()
-            new_password = user_input.get(CONF_ROUTE_PASSWORD, "")
-            clear_password = user_input.get(CLEAR_ROUTE_PASSWORD, False)
-            password = (
-                ""
-                if clear_password
-                else (new_password or effective_option(entry, CONF_ROUTE_PASSWORD, ""))
-            )
-            if new_password and clear_password:
-                errors[CLEAR_ROUTE_PASSWORD] = "replace_or_clear_password"
-            elif password and not username:
-                errors[CONF_ROUTE_USERNAME] = "password_without_username"
-            else:
-                options = dict(entry.options)
-                options.pop(CONF_ROUTE_USERNAME, None)
-                options.pop(CONF_ROUTE_PASSWORD, None)
-                self.hass.config_entries.async_update_entry(
-                    entry,
-                    data={
-                        **entry.data,
-                        CONF_ROUTE_USERNAME: username,
-                        CONF_ROUTE_PASSWORD: password,
-                    },
-                    options={
-                        **options,
-                        CONF_ENABLE_ROUTE: enabled,
-                        CONF_ROUTE_NAME: route_name,
-                        CONF_ROUTE_HOST: route_host,
-                    },
-                )
+            errors = update_route_settings(self.hass, entry, user_input)
+            if not errors:
                 return self.async_abort(reason="route_settings_saved")
+            for key in settings:
+                if key in user_input:
+                    settings[key] = user_input[key]
 
         return self.async_show_form(
             step_id="manage_route",
             data_schema=vol.Schema(
                 {
-                    vol.Optional(CONF_ENABLE_ROUTE, default=enabled): bool,
-                    vol.Optional(CONF_ROUTE_NAME, default=route_name): str,
-                    vol.Optional(CONF_ROUTE_HOST, default=route_host): str,
-                    vol.Optional(CONF_ROUTE_USERNAME, default=username): str,
+                    vol.Optional(
+                        CONF_ENABLE_ROUTE, default=settings[CONF_ENABLE_ROUTE]
+                    ): bool,
+                    vol.Optional(
+                        CONF_ROUTE_NAME, default=settings[CONF_ROUTE_NAME]
+                    ): str,
+                    vol.Optional(
+                        CONF_ROUTE_HOST, default=settings[CONF_ROUTE_HOST]
+                    ): str,
+                    vol.Optional(
+                        CONF_ROUTE_USERNAME, default=settings[CONF_ROUTE_USERNAME]
+                    ): str,
                     vol.Optional(CONF_ROUTE_PASSWORD): ROUTE_PASSWORD_SELECTOR,
                     vol.Optional(CLEAR_ROUTE_PASSWORD, default=False): bool,
                 }
@@ -431,19 +406,99 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Lisää uusi muuttuja."""
         errors: dict[str, str] = {}
+        symbols = await self._async_form_symbols()
 
         if user_input is not None:
+            user_input = dict(user_input)
+            self._apply_catalog_type(
+                user_input, symbols, ("name", "type"), VARIABLE_TYPES, errors
+            )
             existing_names = {v["name"] for v in self._variables}
             if user_input["name"] in existing_names:
                 errors["name"] = "variable_exists"
-            else:
-                self._variables.append(user_input)
-                return await self._save_and_finish()
+            if not errors:
+                self._draft_variable = user_input
+                return await self.async_step_variable_device_class()
 
         return self.async_show_form(
             step_id="add_variable",
-            data_schema=VARIABLE_SCHEMA,
+            data_schema=self._variable_form_schema(symbols),
             errors=errors,
+        )
+
+    def _variable_class_group(self) -> str:
+        var_type = self._draft_variable["type"]
+        if var_type == "BOOL":
+            return "switch" if self._draft_variable.get("writable") else "binary_sensor"
+        if var_type in {"STRING", "TIME"}:
+            return var_type.lower()
+        return "sensor"
+
+    async def async_step_variable_device_class(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose a device class for the resolved variable type."""
+        group = self._variable_class_group()
+        classes = VARIABLE_DEVICE_CLASSES.get(group, {})
+        if user_input is not None or not classes:
+            self._draft_variable["device_class"] = (user_input or {}).get(
+                "device_class", ""
+            )
+            return await self.async_step_variable_unit()
+
+        platform = "sensor" if group == "time" else group
+        translations = await translation.async_get_translations(
+            self.hass, self.hass.config.language, "entity_component", {platform}
+        )
+        options = [
+            {
+                "value": key,
+                "label": translations.get(
+                    f"component.{platform}.entity_component.{key}.name",
+                    key.replace("_", " "),
+                ),
+            }
+            for key in classes
+        ]
+        options.sort(key=lambda option: option["label"].casefold())
+        return self.async_show_form(
+            step_id="variable_device_class",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional("device_class"): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options, mode=SelectSelectorMode.DROPDOWN
+                        )
+                    )
+                }
+            ),
+        )
+
+    async def async_step_variable_unit(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose a native unit for the selected device class."""
+        draft = self._draft_variable
+        classes = VARIABLE_DEVICE_CLASSES.get(self._variable_class_group(), {})
+        units = classes.get(draft["device_class"], [])
+        if user_input is not None or len(units) == 1 or draft["type"] == "BOOL":
+            draft["unit"] = (user_input or {}).get("unit", units[0] if units else "")
+            self._variables.append(draft)
+            return await self._save_and_finish(CONF_VARIABLES)
+
+        schema = {vol.Optional("unit"): str}
+        if units:
+            marker = vol.Optional if "" in units else vol.Required
+            schema = {
+                marker("unit"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[unit for unit in units if unit],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        return self.async_show_form(
+            step_id="variable_unit", data_schema=vol.Schema(schema)
         )
 
     async def async_step_remove_variable(
@@ -455,7 +510,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             self._variables = [
                 v for v in self._variables if v["name"] != name_to_remove
             ]
-            return await self._save_and_finish()
+            return await self._save_and_finish(CONF_VARIABLES)
 
         names = [v["name"] for v in self._variables]
         if not names:
@@ -471,16 +526,19 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Lisää uusi light-profiili."""
         errors: dict[str, str] = {}
+        symbols = await self._async_form_symbols()
 
         if user_input is not None:
-            errors, profile = self._validate_and_build_light_profile(user_input)
+            user_input = self._light_catalog_values(user_input, symbols, errors)
+            profile_errors, profile = self._validate_and_build_light_profile(user_input)
+            errors.update(profile_errors)
             if not errors and profile is not None:
                 self._device_profiles.append(profile)
-                return await self._save_and_finish()
+                return await self._save_and_finish(CONF_DEVICE_PROFILES)
 
         return self.async_show_form(
             step_id="add_light",
-            data_schema=LIGHT_PROFILE_SCHEMA,
+            data_schema=self._light_form_schema(symbols),
             errors=errors,
         )
 
@@ -519,11 +577,14 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             return await self.async_step_init()
 
         errors: dict[str, str] = {}
+        symbols = await self._async_form_symbols()
         if user_input is not None:
-            errors, updated_profile = self._validate_and_build_light_profile(
+            user_input = self._light_catalog_values(user_input, symbols, errors)
+            profile_errors, updated_profile = self._validate_and_build_light_profile(
                 user_input,
                 current_name=original_name,
             )
+            errors.update(profile_errors)
             if not errors and updated_profile is not None:
                 for idx, current in enumerate(self._device_profiles):
                     if (
@@ -532,46 +593,12 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                     ):
                         self._device_profiles[idx] = updated_profile
                         break
-                return await self._save_and_finish()
+                return await self._save_and_finish(CONF_DEVICE_PROFILES)
 
         defaults = self._light_form_defaults(profile)
         return self.async_show_form(
             step_id="edit_light",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("profile_name", default=defaults["profile_name"]): str,
-                    vol.Required(
-                        "on_off_symbol", default=defaults["on_off_symbol"]
-                    ): str,
-                    vol.Optional(
-                        "on_off_type", default=defaults["on_off_type"]
-                    ): vol.In(["BOOL"]),
-                    vol.Optional(
-                        "brightness_symbol", default=defaults["brightness_symbol"]
-                    ): str,
-                    vol.Optional(
-                        "brightness_type", default=defaults["brightness_type"]
-                    ): vol.In(LIGHT_NUMERIC_TYPES),
-                    vol.Optional(
-                        "brightness_min", default=defaults["brightness_min"]
-                    ): vol.Coerce(float),
-                    vol.Optional(
-                        "brightness_max", default=defaults["brightness_max"]
-                    ): vol.Coerce(float),
-                    vol.Optional(
-                        "color_temp_symbol", default=defaults["color_temp_symbol"]
-                    ): str,
-                    vol.Optional(
-                        "color_temp_type", default=defaults["color_temp_type"]
-                    ): vol.In(LIGHT_NUMERIC_TYPES),
-                    vol.Optional(
-                        "color_temp_min", default=defaults["color_temp_min"]
-                    ): vol.Coerce(float),
-                    vol.Optional(
-                        "color_temp_max", default=defaults["color_temp_max"]
-                    ): vol.Coerce(float),
-                }
-            ),
+            data_schema=self._light_form_schema(symbols, defaults),
             errors=errors,
         )
 
@@ -598,23 +625,144 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                     and p.get(PROFILE_KEY_NAME) == profile_name
                 )
             ]
-            return await self._save_and_finish()
+            return await self._save_and_finish(CONF_DEVICE_PROFILES)
 
         return self.async_show_form(
             step_id="remove_light",
             data_schema=vol.Schema({vol.Required("light_name"): vol.In(light_names)}),
         )
 
-    async def _save_and_finish(self) -> FlowResult:
-        """Tallenna päivitetyt muuttujat options-kenttään."""
-        return self.async_create_entry(
-            title="",
-            data={
-                **self.config_entry.options,
-                CONF_VARIABLES: self._variables,
-                CONF_DEVICE_PROFILES: self._device_profiles,
-            },
+    async def _save_and_finish(self, changed: str | None = None) -> FlowResult:
+        """Save the affected collection against the original flow state."""
+        options = dict(self.config_entry.options)
+        if changed == CONF_VARIABLES:
+            current = normalize_variables(
+                effective_option(self.config_entry, changed, []) or []
+            )
+            if current != self._initial_variables:
+                return self.async_abort(reason="configuration_changed")
+            options[changed] = self._variables
+        elif changed == CONF_DEVICE_PROFILES:
+            current = ensure_profile_ids(
+                effective_option(self.config_entry, changed, []) or []
+            )
+            if current != self._initial_profiles:
+                return self.async_abort(reason="configuration_changed")
+            options[changed] = self._device_profiles
+        return self.async_create_entry(title="", data=options)
+
+    async def _async_form_symbols(self) -> dict[str, PlcSymbol]:
+        runtime = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        if runtime is not None:
+            try:
+                return (await runtime["coordinator"].async_get_symbol_catalog()).symbols
+            except HomeAssistantError:
+                pass
+        return {}
+
+    @staticmethod
+    def _symbol_field(
+        symbols: dict[str, PlcSymbol], types: tuple[str, ...], current: str = ""
+    ) -> Any:
+        matches = sorted(
+            (symbol for symbol in symbols.values() if symbol.supported_type in types),
+            key=lambda symbol: symbol.name.casefold(),
         )
+        if not matches or len(matches) > _MAX_SELECTOR_OPTIONS:
+            return str
+        options = [
+            {"value": symbol.name, "label": f"{symbol.name} ({symbol.type})"}
+            for symbol in matches
+        ]
+        if current and all(option["value"] != current for option in options):
+            options.insert(0, {"value": current, "label": current})
+        return SelectSelector(SelectSelectorConfig(options=options, custom_value=True))
+
+    @classmethod
+    def _variable_form_schema(cls, symbols: dict[str, PlcSymbol]) -> vol.Schema:
+        selector = cls._symbol_field(symbols, VARIABLE_TYPES)
+        if selector is str:
+            return VARIABLE_SCHEMA
+        return vol.Schema(
+            {
+                **VARIABLE_SCHEMA.schema,
+                vol.Required("name"): selector,
+                vol.Required("type", default="BOOL"): vol.In(VARIABLE_TYPES),
+            }
+        )
+
+    @staticmethod
+    def _apply_catalog_type(
+        values: dict[str, Any],
+        symbols: dict[str, PlcSymbol],
+        fields: tuple[str, str],
+        allowed_types: tuple[str, ...],
+        errors: dict[str, str],
+    ) -> None:
+        path_key, type_key = fields
+        path = values.get(path_key, "").strip()
+        if path_key in values:
+            values[path_key] = path
+        if (symbol := symbols.get(path)) is not None:
+            if symbol.supported_type in allowed_types:
+                values[type_key] = symbol.supported_type
+            else:
+                errors[path_key] = "unsupported_symbol_type"
+
+    @classmethod
+    def _light_catalog_values(
+        cls,
+        values: dict[str, Any],
+        symbols: dict[str, PlcSymbol],
+        errors: dict[str, str],
+    ) -> dict[str, Any]:
+        values = dict(values)
+        for key in LIGHT_POINT_KEYS:
+            types = ("BOOL",) if key == LIGHT_KEY_ON_OFF else tuple(LIGHT_NUMERIC_TYPES)
+            for field in (key, f"{key}_feedback"):
+                cls._apply_catalog_type(
+                    values, symbols, (f"{field}_symbol", f"{field}_type"), types, errors
+                )
+        return values
+
+    @classmethod
+    def _light_form_schema(
+        cls, symbols: dict[str, PlcSymbol], defaults: dict[str, Any] | None = None
+    ) -> vol.Schema:
+        defaults = defaults or {}
+        name = vol.Required(
+            "profile_name",
+            **({"default": defaults["profile_name"]} if defaults else {}),
+        )
+        fields = {name: str}
+        for key in LIGHT_POINT_KEYS:
+            types = ("BOOL",) if key == LIGHT_KEY_ON_OFF else tuple(LIGHT_NUMERIC_TYPES)
+            for field in (key, f"{key}_feedback"):
+                symbol_key, type_key = f"{field}_symbol", f"{field}_type"
+                value = defaults.get(symbol_key, "")
+                marker = (
+                    vol.Required(symbol_key, **({"default": value} if defaults else {}))
+                    if field == LIGHT_KEY_ON_OFF
+                    else vol.Optional(symbol_key, default=value)
+                )
+                fields[marker] = cls._symbol_field(symbols, types, value)
+                fields[
+                    vol.Optional(
+                        type_key,
+                        default=defaults.get(
+                            type_key, "BOOL" if field.startswith("on_off") else "INT"
+                        ),
+                    )
+                ] = vol.In(types)
+            if key in LIGHT_RANGES:
+                for field, value in zip(("min", "max"), LIGHT_RANGES[key], strict=True):
+                    field_name = f"{key}_{field}"
+                    fields[
+                        vol.Optional(
+                            field_name, default=defaults.get(field_name, value)
+                        )
+                    ] = vol.Coerce(float)
+        return vol.Schema(fields)
 
     def _find_light_profile(self, name: str) -> dict[str, Any] | None:
         """Hae light-profiili nimen perusteella."""
@@ -629,22 +777,22 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     @staticmethod
     def _light_form_defaults(profile: dict[str, Any]) -> dict[str, Any]:
         """Muodosta oletusarvot light-lomakkeelle profiilista."""
-        on_off = profile.get(LIGHT_KEY_ON_OFF, {})
-        brightness = profile.get(LIGHT_KEY_BRIGHTNESS, {})
-        color_temp = profile.get(LIGHT_KEY_COLOR_TEMP, {})
-        return {
-            "profile_name": profile.get(PROFILE_KEY_NAME, ""),
-            "on_off_symbol": on_off.get(PROFILE_KEY_NAME, ""),
-            "on_off_type": on_off.get(PROFILE_KEY_TYPE, "BOOL"),
-            "brightness_symbol": brightness.get(PROFILE_KEY_NAME, ""),
-            "brightness_type": brightness.get(PROFILE_KEY_TYPE, "INT"),
-            "brightness_min": brightness.get(PROFILE_KEY_MIN, 0),
-            "brightness_max": brightness.get(PROFILE_KEY_MAX, 100),
-            "color_temp_symbol": color_temp.get(PROFILE_KEY_NAME, ""),
-            "color_temp_type": color_temp.get(PROFILE_KEY_TYPE, "INT"),
-            "color_temp_min": color_temp.get(PROFILE_KEY_MIN, 2700),
-            "color_temp_max": color_temp.get(PROFILE_KEY_MAX, 6500),
-        }
+        defaults = {"profile_name": profile.get(PROFILE_KEY_NAME, "")}
+        for key in LIGHT_POINT_KEYS:
+            point = profile.get(key, {})
+            feedback = point.get(LIGHT_KEY_FEEDBACK, {})
+            default_type = "BOOL" if key == LIGHT_KEY_ON_OFF else "INT"
+            defaults[f"{key}_symbol"] = point.get(PROFILE_KEY_NAME, "")
+            defaults[f"{key}_type"] = point.get(PROFILE_KEY_TYPE, default_type)
+            defaults[f"{key}_feedback_symbol"] = feedback.get(PROFILE_KEY_NAME, "")
+            defaults[f"{key}_feedback_type"] = feedback.get(
+                PROFILE_KEY_TYPE, defaults[f"{key}_type"]
+            )
+            if key in LIGHT_RANGES:
+                minimum, maximum = LIGHT_RANGES[key]
+                defaults[f"{key}_min"] = point.get(PROFILE_KEY_MIN, minimum)
+                defaults[f"{key}_max"] = point.get(PROFILE_KEY_MAX, maximum)
+        return defaults
 
     def _validate_and_build_light_profile(
         self,
@@ -675,39 +823,6 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             errors["profile_name"] = "light_exists"
             return errors, None
 
-        brightness_symbol = user_input.get("brightness_symbol", "").strip()
-        color_temp_symbol = user_input.get("color_temp_symbol", "").strip()
-        brightness_min = float(user_input.get("brightness_min", 0))
-        brightness_max = float(user_input.get("brightness_max", 100))
-        brightness_type = user_input.get("brightness_type", "INT")
-        color_temp_min = float(user_input.get("color_temp_min", 2700))
-        color_temp_max = float(user_input.get("color_temp_max", 6500))
-        color_temp_type = user_input.get("color_temp_type", "INT")
-
-        for scale, symbol, var_type, minimum, maximum in (
-            (
-                "brightness",
-                brightness_symbol,
-                brightness_type,
-                brightness_min,
-                brightness_max,
-            ),
-            (
-                "color_temp",
-                color_temp_symbol,
-                color_temp_type,
-                color_temp_min,
-                color_temp_max,
-            ),
-        ):
-            if symbol:
-                try:
-                    validate_numeric_range(var_type, minimum, maximum)
-                except ValueError:
-                    errors[f"{scale}_max"] = "invalid_range"
-        if errors:
-            return errors, None
-
         current_profile = (
             self._find_light_profile(current_name) if current_name else None
         )
@@ -727,23 +842,37 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             CONF_PROFILE_TYPE: PROFILE_TYPE_LIGHT,
             PROFILE_KEY_ID: profile_id,
             PROFILE_KEY_NAME: profile_name,
-            LIGHT_KEY_ON_OFF: {
-                PROFILE_KEY_NAME: on_off_symbol,
-                PROFILE_KEY_TYPE: user_input.get("on_off_type", "BOOL"),
-            },
         }
-        if brightness_symbol:
-            profile[LIGHT_KEY_BRIGHTNESS] = {
-                PROFILE_KEY_NAME: brightness_symbol,
-                PROFILE_KEY_TYPE: brightness_type,
-                PROFILE_KEY_MIN: brightness_min,
-                PROFILE_KEY_MAX: brightness_max,
-            }
-        if color_temp_symbol:
-            profile[LIGHT_KEY_COLOR_TEMP] = {
-                PROFILE_KEY_NAME: color_temp_symbol,
-                PROFILE_KEY_TYPE: color_temp_type,
-                PROFILE_KEY_MIN: color_temp_min,
-                PROFILE_KEY_MAX: color_temp_max,
-            }
-        return errors, profile
+        for key in LIGHT_POINT_KEYS:
+            symbol = user_input.get(f"{key}_symbol", "").strip()
+            feedback = user_input.get(f"{key}_feedback_symbol", "").strip()
+            if not symbol:
+                if feedback:
+                    errors[f"{key}_symbol"] = "command_required"
+                continue
+            kind = user_input.get(
+                f"{key}_type", "BOOL" if key == LIGHT_KEY_ON_OFF else "INT"
+            )
+            point = {PROFILE_KEY_NAME: symbol, PROFILE_KEY_TYPE: kind}
+            if feedback:
+                point[LIGHT_KEY_FEEDBACK] = {
+                    PROFILE_KEY_NAME: feedback,
+                    PROFILE_KEY_TYPE: user_input.get(f"{key}_feedback_type", kind),
+                }
+            if key in LIGHT_RANGES:
+                default_min, default_max = LIGHT_RANGES[key]
+                minimum = float(user_input.get(f"{key}_min", default_min))
+                maximum = float(user_input.get(f"{key}_max", default_max))
+                try:
+                    validate_numeric_range(kind, minimum, maximum)
+                    if feedback:
+                        validate_numeric_range(
+                            point[LIGHT_KEY_FEEDBACK][PROFILE_KEY_TYPE],
+                            minimum,
+                            maximum,
+                        )
+                except ValueError:
+                    errors[f"{key}_max"] = "invalid_range"
+                point.update({PROFILE_KEY_MIN: minimum, PROFILE_KEY_MAX: maximum})
+            profile[key] = point
+        return (errors, None) if errors else (errors, validate_light_profile(profile))

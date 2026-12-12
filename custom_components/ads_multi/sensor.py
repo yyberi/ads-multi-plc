@@ -23,6 +23,7 @@ from .const import (
     ATTR_VAR_TYPE,
     DOMAIN,
 )
+from .helpers import entity_unique_id
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -97,7 +98,7 @@ class AdsPlcSensor(CoordinatorEntity, SensorEntity):
         friendly: str = variable.get("friendly_name") or var_name
 
         # Unique ID: domain + entry_id + muuttujan nimi (uniikki per PLC)
-        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{var_name}"
+        self._attr_unique_id = entity_unique_id(entry.entry_id, var_name, "sensor")
         self._attr_name = friendly
         self._attr_native_unit_of_measurement = variable.get("unit") or None
 

@@ -100,6 +100,71 @@ class SymbolDiscoveryTests(unittest.TestCase):
         )
         self.assertFalse(catalog.limited)
 
+    def test_scalar_aliases_preserve_declarations_and_resolve_for_forms(self):
+        types = (
+            type_entry("T_LEVEL", "BYTE"),
+            type_entry("T_DIMMER", "t_level"),
+            type_entry("T_LABEL", "STRING(40)"),
+            type_entry("ST_Light", children=(type_entry("level", "T_DIMMER"),)),
+        )
+        data = b"".join(types)
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "GVL.Level", "T_LEVEL"),
+            ads_symbol(plc, "GVL.Lights", "ARRAY [1..2] OF ST_Light"),
+            ads_symbol(plc, "GVL.Lights[2].level", "INT"),
+            ads_symbol(plc, "GVL.Label", "T_LABEL"),
+        ]
+        plc.read.side_effect = [
+            struct.pack("<6I", 4, 0, len(types), len(data), 0, 0),
+            data,
+        ]
+        symbols = read_symbol_catalog(plc).symbols
+        self.assertEqual(symbols["GVL.Level"].type, "T_LEVEL")
+        self.assertEqual(symbols["GVL.Level"].supported_type, "BYTE")
+        self.assertEqual(symbols["GVL.Lights[1].level"].type, "T_DIMMER")
+        self.assertEqual(symbols["GVL.Lights[1].level"].supported_type, "BYTE")
+        self.assertEqual(symbols["GVL.Lights[2].level"].supported_type, "INT")
+        self.assertEqual(symbols["GVL.Label"].supported_type, "STRING")
+        self.assertIsNone(symbols["GVL.Lights[1]"].supported_type)
+
+        schema = AdsMultiOptionsFlow._variable_form_schema(symbols)
+        options = schema.schema["name"].config["options"]
+        self.assertIn("GVL.Level", {item["value"] for item in options})
+        values = {"name": "GVL.Level", "type": "BOOL"}
+        errors = {}
+        AdsMultiOptionsFlow._apply_catalog_type(
+            values, symbols, ("name", "type"), ("BOOL", "BYTE"), errors
+        )
+        self.assertEqual(errors, {})
+        self.assertEqual(values["type"], "BYTE")
+
+    def test_array_and_unresolved_aliases_are_not_selectable_as_scalars(self):
+        types = (
+            type_entry("T_LEVELS", "BYTE", dimensions=((1, 2),)),
+            type_entry("ST_Light", children=(type_entry("levels", "T_LEVELS"),)),
+            type_entry("T_UNKNOWN", "MISSING"),
+            type_entry("T_LOOP", "T_OTHER"),
+            type_entry("T_OTHER", "T_LOOP"),
+        )
+        data = b"".join(types)
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "GVL.Light", "ST_Light"),
+            ads_symbol(plc, "GVL.Unknown", "T_UNKNOWN"),
+            ads_symbol(plc, "GVL.Loop", "T_LOOP"),
+        ]
+        plc.read.side_effect = [
+            struct.pack("<6I", 3, 0, len(types), len(data), 0, 0),
+            data,
+        ]
+        catalog = read_symbol_catalog(plc)
+        self.assertIsNone(catalog.symbols["GVL.Light.levels"].supported_type)
+        self.assertEqual(catalog.symbols["GVL.Light.levels[1]"].supported_type, "BYTE")
+        self.assertIsNone(catalog.symbols["GVL.Unknown"].supported_type)
+        self.assertIsNone(catalog.symbols["GVL.Loop"].supported_type)
+        self.assertTrue(catalog.limited)
+
     def test_symbol_upload_remains_usable_without_data_type_table(self):
         plc = Mock()
         plc.get_all_symbols.return_value = [

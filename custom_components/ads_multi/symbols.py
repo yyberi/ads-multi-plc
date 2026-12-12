@@ -38,11 +38,12 @@ class PlcSymbol:
 
     name: str
     type: str
+    base_type: str | None = None
 
     @property
     def supported_type(self) -> str | None:
         """Return a type the integration can read and store."""
-        declared = self.type.upper()
+        declared = (self.base_type or self.type).upper()
         if _STRING.fullmatch(declared):
             return "STRING"
         return declared if declared in ADS_TYPES else None
@@ -154,6 +155,14 @@ def _expand_symbols(
     limited = False
     maximum = len(symbols) + _MAX_EXPANDED_SYMBOLS
 
+    def add_child(
+        path: str, declaration: str, field: _DataType | None, depth: int
+    ) -> None:
+        # Use inline field metadata only when it matches the uploaded declaration.
+        symbol = catalog.setdefault(path, PlcSymbol(path, declaration))
+        if symbol.type.upper() == declaration.upper():
+            visit(path, declaration, field, depth)
+
     def visit(path: str, declaration: str, field: _DataType | None, depth: int) -> None:
         nonlocal limited
         if depth >= _MAX_DEPTH or len(catalog) >= maximum:
@@ -162,7 +171,9 @@ def _expand_symbols(
 
         element_type, dimensions = _array_type(declaration)
         definition = types.get(declaration.upper())
-        details = field or definition
+        details = (
+            field if field and (field.dimensions or field.children) else definition
+        )
         if details and details.dimensions and not dimensions:
             dimensions = details.dimensions
             element_type = details.type or declaration
@@ -183,12 +194,16 @@ def _expand_symbols(
                 if len(catalog) >= maximum:
                     limited = True
                     break
-                catalog.setdefault(child, PlcSymbol(child, element_type))
-                visit(child, element_type, inline_struct, depth + 1)
+                add_child(child, element_type, inline_struct, depth + 1)
             return
 
         if definition and definition.type and not definition.children:
-            if definition.type.upper() != declaration.upper():
+            if definition.type.upper() == declaration.upper():
+                return
+            resolved = PlcSymbol(path, catalog[path].type, base_type=definition.type)
+            if resolved.supported_type:
+                catalog[path] = resolved
+            else:
                 visit(path, definition.type, field, depth + 1)
             return
 
@@ -204,8 +219,7 @@ def _expand_symbols(
                 limited = True
                 break
             child = f"{path}.{member.name}"
-            catalog.setdefault(child, PlcSymbol(child, member.type))
-            visit(child, member.type, member, depth + 1)
+            add_child(child, member.type, member, depth + 1)
 
     for symbol in symbols.values():
         if not symbol.supported_type:

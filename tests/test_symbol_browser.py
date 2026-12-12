@@ -100,6 +100,35 @@ class SymbolDiscoveryTests(unittest.TestCase):
         )
         self.assertFalse(catalog.limited)
 
+    def test_native_bool_fields_keep_their_type_when_plc_reports_byte_storage(self):
+        types = (
+            type_entry("BOOL", "BYTE"),
+            type_entry("T_SWITCH", "BOOL"),
+            type_entry(
+                "FB_Dimmer",
+                children=(
+                    type_entry("bRemoteControl", "BOOL"),
+                    type_entry("bState", "T_SWITCH"),
+                    type_entry("nLevel", "BYTE"),
+                ),
+            ),
+        )
+        data = b"".join(types)
+        plc = Mock()
+        plc.get_all_symbols.return_value = [
+            ads_symbol(plc, "LIGHTS.fbRoom", "FB_Dimmer"),
+            ads_symbol(plc, "LIGHTS.states", "ARRAY [1..2] OF BOOL"),
+        ]
+        plc.read.side_effect = [
+            struct.pack("<6I", 2, 0, len(types), len(data), 0, 0),
+            data,
+        ]
+        symbols = read_symbol_catalog(plc).symbols
+        self.assertEqual(symbols["LIGHTS.fbRoom.bRemoteControl"].supported_type, "BOOL")
+        self.assertEqual(symbols["LIGHTS.fbRoom.bState"].supported_type, "BOOL")
+        self.assertEqual(symbols["LIGHTS.fbRoom.nLevel"].supported_type, "BYTE")
+        self.assertEqual(symbols["LIGHTS.states[1]"].supported_type, "BOOL")
+
     def test_scalar_aliases_preserve_declarations_and_resolve_for_forms(self):
         types = (
             type_entry("T_LEVEL", "BYTE"),

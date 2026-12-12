@@ -198,7 +198,12 @@ def _expand_symbols(
             return
 
         if definition and definition.type and not definition.children:
-            if definition.type.upper() == declaration.upper():
+            # TwinCAT can report a native scalar's storage type (e.g. BOOL as BYTE).
+            # Only resolve aliases when the declared type is not already supported.
+            if (
+                catalog[path].supported_type
+                or definition.type.upper() == declaration.upper()
+            ):
                 return
             resolved = PlcSymbol(path, catalog[path].type, base_type=definition.type)
             if resolved.supported_type:

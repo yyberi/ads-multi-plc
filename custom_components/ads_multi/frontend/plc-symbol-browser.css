@@ -168,7 +168,13 @@ form { display: grid; gap: 12px; }
 fieldset { margin: 6px 0 0; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
 legend { padding: 0 6px; }
 .mapping-role { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; padding: 8px 0 12px; }
-.mapping-role + .mapping-role { border-top: 1px solid var(--border); }
+.light-options, .light-extras, .light-extra { border-top: 1px solid var(--border); padding-top: 12px; }
+.light-options { gap: 18px; }
+.light-extras { margin-top: 12px; }
+.light-extras .actions { margin: 12px 0 0; }
+.light-extra .card-heading { margin: 0; }
+.light-extra { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+.light-extra > :is(.card-heading, .hint, .check-field) { grid-column: 1 / -1; }
 .mapping-role h3 { grid-column: 1 / -1; }
 .signal { display: grid; grid-template-columns: minmax(0, 1fr) minmax(56px, auto); gap: 6px; }
 .batch-row {
@@ -179,7 +185,7 @@ legend { padding: 0 6px; }
 .batch-row > :not(strong, .small) { grid-column: 1 / -1; }
 
 @media (max-width: 640px) {
-  .mapping-role, .template-fill { grid-template-columns: minmax(0, 1fr); }
+  .mapping-role, .template-fill, .light-extra { grid-template-columns: minmax(0, 1fr); }
   .heading .button-link { font-size: 0; padding: 6px; }
   .heading .button-link ha-icon { --mdc-icon-size: 18px; }
   .stat-label { font-size: 0.74rem; }

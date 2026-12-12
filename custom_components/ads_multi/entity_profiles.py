@@ -8,6 +8,7 @@ from typing import Any
 
 from .const import (
     CONF_PROFILE_TYPE,
+    LIGHT_ENTITIES,
     LIGHT_KEY_FEEDBACK,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
@@ -106,3 +107,20 @@ def collect_profile_points(profiles: list[dict[str, Any]]) -> list[dict[str, str
                 }
             )
     return points
+
+
+def light_extras(
+    profiles: list[dict[str, Any]], kind: str
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Pair each configured sensor or button with its parent light."""
+    return [
+        (profile, entity)
+        for profile in get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
+        for entity in profile.get(LIGHT_ENTITIES, [])
+        if entity["kind"] == kind
+    ]
+
+
+def light_extra_key(profile: dict[str, Any], entity: dict[str, Any]) -> str:
+    """Keep the entity identity independent of display names and list order."""
+    return f"light:{profile[PROFILE_KEY_ID]}:{entity['name']}"

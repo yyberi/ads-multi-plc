@@ -46,6 +46,7 @@ class LightMappingTests(unittest.TestCase):
                 document.body.replaceChildren(panel.symbolBrowser(), panel.renderEditor(), panel.dialog);
             }"""
         )
+        page.locator(".light-options input").first.check()
         browser = page.locator(".browser")
         dialog = page.locator("dialog")
 
@@ -121,6 +122,69 @@ class LightMappingTests(unittest.TestCase):
         self.assertEqual(signals.last.locator("input").input_value(), name)
         self.assertEqual(signals.last.locator("select").input_value(), "BOOL")
 
+    def test_light_rgb_and_extra_entities(self):
+        page = self.page
+        page.evaluate(
+            """() => {
+                const panel = document.createElement("ads-multi-symbol-browser");
+                window.panel = panel;
+                panel.hass = {language: "fi", callWS: async ({type}) => ({
+                    get: {name: "ADS"},
+                    plcs: [{id: "test", name: "Test", entity_count: 0}],
+                    configuration: {templates: [], entities: []},
+                    symbols: {symbols: [
+                        {name: "MAIN.seconds", type: "DWORD", supported_type: "DWORD"},
+                        {name: "MAIN.reset", type: "BOOL", supported_type: "BOOL"}
+                    ]}
+                })[type.split("/").pop()]};
+                panel.mutate = (_, data) => { window.saved = structuredClone(data.lights[0]); };
+                document.body.replaceChildren(panel);
+            }"""
+        )
+        page.get_by_role("button", name="Hallitse entiteettejä").click()
+        page.get_by_role("button", name="Lisää entiteetti").click()
+        page.get_by_role("button", name="Valo", exact=True).click()
+        page.get_by_label("Valon nimi").fill("Test")
+        roles = page.locator(".mapping-role")
+        self.assertEqual(roles.count(), 1)
+        roles.first.locator("input").first.fill("MAIN.on")
+        page.get_by_label("RGB").check()
+        for index, key in enumerate(("red", "green", "blue"), start=1):
+            roles.nth(index).locator("input").first.fill("MAIN." + key)
+        for label, name, symbol, invalid in (
+            ("Lisää sensori", "Käyttöaika", "MAIN.seconds", "MAIN.reset"),
+            ("Lisää painike", "Nollaus", "MAIN.reset", "MAIN.seconds"),
+        ):
+            page.get_by_role("button", name=label).click()
+            row = page.locator(".light-extra").last
+            row.locator("input").first.fill(name)
+            row.locator(".signal button").click()
+            dialog = page.locator("dialog")
+            dialog.locator("input[type=search]").fill("MAIN")
+            self.assertTrue(dialog.get_by_title(invalid, exact=True).is_disabled())
+            dialog.get_by_title(symbol, exact=True).click()
+        page.get_by_label("Yksikkö").fill("s")
+        page.get_by_label("Laskurin tilastointi").select_option("total_increasing")
+        page.locator('button[type="submit"]').click()
+        saved = page.evaluate("window.saved.mapping")
+        self.assertEqual(
+            saved["red"], {"name": "MAIN.red", "type": "BYTE", "min": 0, "max": 255}
+        )
+        self.assertEqual(saved["entities"][0]["type"], "DWORD")
+        self.assertEqual(saved["entities"][0]["state_class"], "total_increasing")
+        self.assertEqual(saved["entities"][1]["type"], "BOOL")
+        page.evaluate(
+            'panel.openEditor("light", {name: "Test", id: "test", ...saved.mapping})'
+        )
+        self.assertTrue(page.get_by_label("RGB").is_checked())
+        self.assertEqual(page.locator(".light-extra").count(), 2)
+        page.get_by_label("RGB").uncheck()
+        page.locator(".light-extra").first.get_by_role("button", name="Poista").click()
+        page.locator('button[type="submit"]').click()
+        changed = page.evaluate("window.saved.mapping")
+        self.assertEqual(set(changed), {"on_off", "entities"})
+        self.assertEqual(changed["entities"], saved["entities"][1:])
+
     def test_saved_types_match_the_form(self):
         page = self.page
         for mode in ("light", "template", "batch"):
@@ -142,6 +206,8 @@ class LightMappingTests(unittest.TestCase):
                 }""",
                     mode,
                 )
+                page.locator(".light-options input").nth(0).check()
+                page.locator(".light-options input").nth(1).check()
                 roles = page.locator(".mapping-role")
                 roles.first.locator('input[type="text"]').first.fill("bOn")
                 for role in (roles.nth(1), roles.nth(2)):

@@ -5,7 +5,11 @@ from __future__ import annotations
 import contextlib
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -23,7 +27,9 @@ from .const import (
     ATTR_VAR_TYPE,
     DOMAIN,
 )
-from .helpers import entity_unique_id
+from .entity_profiles import light_extra_key, light_extras
+from .helpers import entity_unique_id, light_device_info
+from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -69,6 +75,10 @@ async def async_setup_entry(
         if var["type"].upper() in SENSOR_TYPES
     ]
     entities.extend(
+        AdsPlcSensor(coordinator, variable, entry, light=profile)
+        for profile, variable in light_extras(data.get("device_profiles", []), "sensor")
+    )
+    entities.extend(
         [
             AdsPlcPyadsVersionSensor(coordinator, entry, device_info, data),
             AdsPlcCurrentIpSensor(coordinator, entry, device_info, data),
@@ -88,6 +98,8 @@ class AdsPlcSensor(CoordinatorEntity, SensorEntity):
         coordinator: AdsPlcCoordinator,
         variable: dict[str, Any],
         entry: ConfigEntry,
+        *,
+        light: dict[str, Any] | None = None,
     ) -> None:
         """Alusta."""
         super().__init__(coordinator)
@@ -97,10 +109,21 @@ class AdsPlcSensor(CoordinatorEntity, SensorEntity):
         var_name: str = variable["name"]
         friendly: str = variable.get("friendly_name") or var_name
 
-        # Unique ID: domain + entry_id + muuttujan nimi (uniikki per PLC)
-        self._attr_unique_id = entity_unique_id(entry.entry_id, var_name, "sensor")
+        key = light_extra_key(light, variable) if light else var_name
+        self._attr_unique_id = entity_unique_id(entry.entry_id, key, "sensor")
         self._attr_name = friendly
         self._attr_native_unit_of_measurement = variable.get("unit") or None
+
+        if light:
+            self._attr_has_entity_name = True
+            self._attr_device_info = light_device_info(entry.entry_id, light)
+            if (
+                self._attr_native_unit_of_measurement
+                in VARIABLE_DEVICE_CLASSES["sensor"]["duration"]
+            ):
+                self._attr_device_class = SensorDeviceClass.DURATION
+            if state_class := variable.get("state_class"):
+                self._attr_state_class = SensorStateClass(state_class)
 
         # Aseta device_class jos annettu
         dc = variable.get("device_class", "")

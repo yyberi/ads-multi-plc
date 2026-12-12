@@ -10,10 +10,12 @@ import voluptuous as vol
 from .ads_connection import NUMERIC_BOUNDS, validate_numeric_range
 from .const import (
     CONF_PROFILE_TYPE,
+    LIGHT_ENTITIES,
     LIGHT_KEY_BRIGHTNESS,
     LIGHT_KEY_COLOR_TEMP,
     LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
+    LIGHT_RGB_KEYS,
     PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
     PROFILE_KEY_MIN,
@@ -23,8 +25,17 @@ from .const import (
 )
 from .entity_profiles import available_light_profile_id, get_profiles_by_type
 
-LIGHT_POINT_KEYS = (LIGHT_KEY_ON_OFF, LIGHT_KEY_BRIGHTNESS, LIGHT_KEY_COLOR_TEMP)
-LIGHT_RANGES = {LIGHT_KEY_BRIGHTNESS: (0, 100), LIGHT_KEY_COLOR_TEMP: (2700, 6500)}
+LIGHT_POINT_KEYS = (
+    LIGHT_KEY_ON_OFF,
+    LIGHT_KEY_BRIGHTNESS,
+    LIGHT_KEY_COLOR_TEMP,
+    *LIGHT_RGB_KEYS,
+)
+LIGHT_RANGES = {
+    LIGHT_KEY_BRIGHTNESS: (0, 100),
+    LIGHT_KEY_COLOR_TEMP: (2700, 6500),
+    **dict.fromkeys(LIGHT_RGB_KEYS, (0, 255)),
+}
 LIGHT_MAPPING = "mapping"
 MAX_LIGHTS_PER_SAVE = 100
 _TEXT = vol.All(str, vol.Strip, vol.Length(min=1))
@@ -71,6 +82,62 @@ def _validate_point(section: dict[str, Any], key: str) -> dict[str, Any]:
     return point
 
 
+_SENSOR_SCHEMA = vol.Schema(
+    {
+        vol.Required("kind"): "sensor",
+        vol.Required("friendly_name"): _TEXT,
+        vol.Required("name"): _TEXT,
+        vol.Required("type"): vol.All(str, vol.Upper, vol.In(NUMERIC_BOUNDS)),
+        vol.Optional("unit"): vol.All(str, vol.Strip),
+        vol.Optional("state_class"): vol.In(("", "total", "total_increasing")),
+        vol.Optional("async_read"): bool,
+    }
+)
+_BUTTON_SCHEMA = vol.Schema(
+    {
+        vol.Required("kind"): "button",
+        vol.Required("friendly_name"): _TEXT,
+        vol.Required("name"): _TEXT,
+        vol.Required("type"): vol.All(str, vol.Upper, "BOOL"),
+    }
+)
+_MAPPING_SCHEMA = {
+    vol.Required(LIGHT_KEY_ON_OFF): dict,
+    **{vol.Optional(key): dict for key in LIGHT_RANGES},
+    vol.Optional(LIGHT_ENTITIES): [vol.Any(_SENSOR_SCHEMA, _BUTTON_SCHEMA)],
+}
+
+
+def _validate_mapping(mapping: dict[str, Any]) -> dict[str, Any]:
+    rgb = set(LIGHT_RGB_KEYS).intersection(mapping)
+    if rgb and len(rgb) != len(LIGHT_RGB_KEYS):
+        msg = "RGB requires red, green and blue command symbols."
+        raise ValueError(msg)
+    for key in LIGHT_POINT_KEYS:
+        if key in mapping:
+            mapping[key] = _validate_point(mapping[key], key)
+    if rgb and len({mapping[key]["name"].casefold() for key in rgb}) != len(rgb):
+        msg = "Use distinct command symbols for red, green and blue."
+        raise ValueError(msg)
+    entities = mapping.get(LIGHT_ENTITIES, [])
+    controls = {
+        signal["name"].casefold()
+        for key in LIGHT_POINT_KEYS
+        if key in mapping
+        for signal in (mapping[key], mapping[key].get(LIGHT_KEY_FEEDBACK, mapping[key]))
+    }
+    if any(
+        item["kind"] == "button" and item["name"].casefold() in controls
+        for item in entities
+    ):
+        msg = "Use a separate BOOL command for the button."
+        raise ValueError(msg)
+    if len({item["name"].casefold() for item in entities}) != len(entities):
+        msg = "Additional entity symbols must be unique within a light."
+        raise ValueError(msg)
+    return mapping
+
+
 def validate_light_profile(profile: dict[str, Any]) -> dict[str, Any]:
     """Validate a stored profile, including profiles with a shared command and state."""
     light = vol.Schema(
@@ -79,16 +146,11 @@ def validate_light_profile(profile: dict[str, Any]) -> dict[str, Any]:
                 str, vol.Lower, PROFILE_TYPE_LIGHT
             ),
             vol.Required(PROFILE_KEY_NAME): _TEXT,
-            vol.Required(LIGHT_KEY_ON_OFF): dict,
-            vol.Optional(LIGHT_KEY_BRIGHTNESS): dict,
-            vol.Optional(LIGHT_KEY_COLOR_TEMP): dict,
+            **_MAPPING_SCHEMA,
         },
         extra=vol.ALLOW_EXTRA,
     )(profile)
-    for key in LIGHT_POINT_KEYS:
-        if key in light:
-            light[key] = _validate_point(light[key], key)
-    return light
+    return _validate_mapping(light)
 
 
 def validate_light_template(template: dict[str, Any]) -> dict[str, Any]:
@@ -96,20 +158,9 @@ def validate_light_template(template: dict[str, Any]) -> dict[str, Any]:
     item = vol.Schema(
         {vol.Required(PROFILE_KEY_NAME): _TEXT, vol.Required(LIGHT_MAPPING): dict}
     )(template)
-    mapping = item[LIGHT_MAPPING]
-    vol.Schema(
-        {
-            vol.Required(LIGHT_KEY_ON_OFF): dict,
-            vol.Optional(LIGHT_KEY_BRIGHTNESS): dict,
-            vol.Optional(LIGHT_KEY_COLOR_TEMP): dict,
-        }
-    )(mapping)
-    mapping = {
-        key: _validate_point(mapping[key], key)
-        for key in LIGHT_POINT_KEYS
-        if key in mapping
-    }
-    for point in mapping.values():
+    mapping = _validate_mapping(vol.Schema(_MAPPING_SCHEMA)(item[LIGHT_MAPPING]))
+    points = [mapping[key] for key in LIGHT_POINT_KEYS if key in mapping]
+    for point in [*points, *mapping.get(LIGHT_ENTITIES, [])]:
         for signal in (point, point.get(LIGHT_KEY_FEEDBACK, point)):
             if not _RELATIVE_PATH.fullmatch(signal[PROFILE_KEY_NAME]):
                 msg = f"Invalid relative symbol path: {signal[PROFILE_KEY_NAME]}"
@@ -137,6 +188,9 @@ def resolve_light_mapping(mapping: dict[str, Any], base: str) -> dict[str, Any]:
 
     result = {}
     for key, point in mapping.items():
+        if key == LIGHT_ENTITIES:
+            result[key] = [full_path(entity) for entity in point]
+            continue
         result[key] = full_path(point)
         if LIGHT_KEY_FEEDBACK in point:
             result[key][LIGHT_KEY_FEEDBACK] = full_path(point[LIGHT_KEY_FEEDBACK])

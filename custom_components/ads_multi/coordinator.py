@@ -18,7 +18,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .ads_connection import ads_type, validate_ads_write
 from .const import CONF_ASYNC_READ, PROFILE_TYPE_LIGHT
-from .entity_profiles import collect_profile_points, get_profiles_by_type
+from .entity_profiles import collect_profile_points, get_profiles_by_type, light_extras
 from .symbols import MAX_PREVIEW_SYMBOLS, SymbolCatalog, read_symbol_catalog
 
 if TYPE_CHECKING:
@@ -456,7 +456,8 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
             )
         }
 
-        for var in variables:
+        sensors = [entity for _, entity in light_extras(device_profiles, "sensor")]
+        for var in [*variables, *sensors]:
             name = str(var.get("name", ""))
             var_type = str(var.get("type", "")).upper()
             if not name or not var_type:

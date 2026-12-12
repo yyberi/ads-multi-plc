@@ -1,4 +1,4 @@
-"""Light-platform: profiilipohjaiset valot (on/off, himmennys, valolämpötila)."""
+"""Light-platform: profiilipohjaiset valot (on/off, himmennys, värilämpötila, RGB)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components import light as light_comp
 from homeassistant.components.light import ColorMode, LightEntity
+from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .ads_connection import INTEGER_BOUNDS
@@ -18,6 +19,7 @@ from .const import (
     LIGHT_KEY_COLOR_TEMP,
     LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
+    LIGHT_RGB_KEYS,
     PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
     PROFILE_KEY_MIN,
@@ -26,7 +28,7 @@ from .const import (
     PROFILE_TYPE_LIGHT,
 )
 from .entity_profiles import get_profiles_by_type, slugify_profile_id
-from .helpers import entity_unique_id
+from .helpers import entity_unique_id, light_device_info
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -82,16 +84,46 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
         unique_slug = slugify_profile_id(profile_id)
         self._attr_unique_id = entity_unique_id(entry.entry_id, unique_slug, "light")
         self._attr_name = profile_name
-
+        self._attr_device_info = light_device_info(entry.entry_id, profile)
+        self._rgb = [profile[key] for key in LIGHT_RGB_KEYS if key in profile]
+        modes = set()
         if self._color_temp:
-            self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
-            self._attr_color_mode = ColorMode.COLOR_TEMP
-        elif self._brightness:
-            self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
-            self._attr_color_mode = ColorMode.BRIGHTNESS
-        else:
-            self._attr_supported_color_modes = {ColorMode.ONOFF}
-            self._attr_color_mode = ColorMode.ONOFF
+            modes.add(ColorMode.COLOR_TEMP)
+        if self._rgb:
+            modes.add(ColorMode.RGB)
+        if not modes:
+            modes.add(ColorMode.BRIGHTNESS if self._brightness else ColorMode.ONOFF)
+        self._attr_supported_color_modes = modes
+        self._attr_color_mode = (
+            ColorMode.COLOR_TEMP if self._color_temp else next(iter(modes))
+        )
+        self._last_rgb = self.rgb_color
+        self._last_kelvin = self.color_temp_kelvin
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Follow external color changes when the PLC exposes both controls."""
+        if self._rgb and self._color_temp:
+            rgb, kelvin = self.rgb_color, self.color_temp_kelvin
+            if rgb is not None and rgb != self._last_rgb:
+                self._attr_color_mode = ColorMode.RGB
+            elif kelvin is not None and kelvin != self._last_kelvin:
+                self._attr_color_mode = ColorMode.COLOR_TEMP
+            self._last_rgb, self._last_kelvin = rgb, kelvin
+        super()._handle_coordinator_update()
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int] | None:
+        """Read all three feedback channels in Home Assistant's 0..255 range."""
+        if not self._rgb:
+            return None
+        values = []
+        for point in self._rgb:
+            value = self._read_value(point)
+            if value is None:
+                return None
+            values.append(self._scale_to_ha(float(value), point["min"], point["max"]))
+        return values[0], values[1], values[2]
 
     @property
     def is_on(self) -> bool | None:
@@ -148,7 +180,12 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
             )
             await self._write_value(self._brightness, target)
 
-        if self._color_temp:
+        if self._rgb and (rgb := kwargs.get(light_comp.ATTR_RGB_COLOR)) is not None:
+            for point, channel in zip(self._rgb, rgb, strict=True):
+                target = self._scale_from_ha(channel, point["min"], point["max"])
+                await self._write_value(point, target)
+            self._attr_color_mode = ColorMode.RGB
+        elif self._color_temp:
             kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
             if kelvin is None and ATTR_COLOR_TEMP in kwargs:
                 mired = int(kwargs[ATTR_COLOR_TEMP])
@@ -161,6 +198,7 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
                     float(self._color_temp[PROFILE_KEY_MAX]),
                 )
                 await self._write_value(self._color_temp, kelvin_value)
+                self._attr_color_mode = ColorMode.COLOR_TEMP
 
         await self._write_value(self._on_off, value=True)
 

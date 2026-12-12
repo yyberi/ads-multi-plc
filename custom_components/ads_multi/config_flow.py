@@ -10,6 +10,8 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import translation
 from homeassistant.helpers.selector import (
+    ObjectSelector,
+    ObjectSelectorConfig,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
@@ -46,8 +48,10 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_SETTINGS_FILE,
     DOMAIN,
+    LIGHT_ENTITIES,
     LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
+    LIGHT_RGB_KEYS,
     PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
     PROFILE_KEY_MIN,
@@ -723,6 +727,22 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                 cls._apply_catalog_type(
                     values, symbols, (f"{field}_symbol", f"{field}_type"), types, errors
                 )
+        extras = values.get(LIGHT_ENTITIES)
+        if isinstance(extras, list):
+            normalized = []
+            for item in extras:
+                if not isinstance(item, dict):
+                    errors[LIGHT_ENTITIES] = "invalid_light_entities"
+                    return values
+                entity = dict(item)
+                if symbol := symbols.get(str(entity.get("name", "")).strip()):
+                    entity["type"] = symbol.supported_type
+                if entity.get("kind") == "button":
+                    for field in ("async_read", "unit", "state_class"):
+                        if not entity.get(field):
+                            entity.pop(field, None)
+                normalized.append(entity)
+            values[LIGHT_ENTITIES] = normalized
         return values
 
     @classmethod
@@ -762,7 +782,63 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                             field_name, default=defaults.get(field_name, value)
                         )
                     ] = vol.Coerce(float)
+        fields[
+            vol.Optional(LIGHT_ENTITIES, default=defaults.get(LIGHT_ENTITIES, []))
+        ] = cls._light_entities_selector(symbols)
         return vol.Schema(fields)
+
+    @classmethod
+    def _light_entities_selector(cls, symbols: dict[str, PlcSymbol]) -> ObjectSelector:
+        """Offer repeatable mappings on HA versions with structured selectors."""
+        if "fields" not in ObjectSelectorConfig.__annotations__:
+            return ObjectSelector()
+        types = ("BOOL", *LIGHT_NUMERIC_TYPES)
+        path = cls._symbol_field(symbols, types)
+        return ObjectSelector(
+            ObjectSelectorConfig(
+                multiple=True,
+                label_field="friendly_name",
+                description_field="name",
+                fields={
+                    "kind": {
+                        "label": "Entiteetti",
+                        "required": True,
+                        "selector": {"select": {"options": ["sensor", "button"]}},
+                    },
+                    "friendly_name": {
+                        "label": "Nimi",
+                        "required": True,
+                        "selector": {"text": {}},
+                    },
+                    "name": {
+                        "label": "ADS-symboli",
+                        "required": True,
+                        "selector": {"text": {}}
+                        if path is str
+                        else path.serialize()["selector"],
+                    },
+                    "type": {
+                        "label": "PLC-tyyppi",
+                        "required": True,
+                        "selector": {"select": {"options": list(types)}},
+                    },
+                    "unit": {
+                        "label": "Sensorin yksikkö (esim. s)",
+                        "selector": {"text": {}},
+                    },
+                    "state_class": {
+                        "label": "Laskurin tilastointi",
+                        "selector": {
+                            "select": {"options": ["total", "total_increasing"]}
+                        },
+                    },
+                    "async_read": {
+                        "label": "Lue sensori ADS-ilmoituksilla",
+                        "selector": {"boolean": {}},
+                    },
+                },
+            )
+        )
 
     def _find_light_profile(self, name: str) -> dict[str, Any] | None:
         """Hae light-profiili nimen perusteella."""
@@ -777,7 +853,10 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     @staticmethod
     def _light_form_defaults(profile: dict[str, Any]) -> dict[str, Any]:
         """Muodosta oletusarvot light-lomakkeelle profiilista."""
-        defaults = {"profile_name": profile.get(PROFILE_KEY_NAME, "")}
+        defaults = {
+            "profile_name": profile.get(PROFILE_KEY_NAME, ""),
+            LIGHT_ENTITIES: profile.get(LIGHT_ENTITIES, []),
+        }
         for key in LIGHT_POINT_KEYS:
             point = profile.get(key, {})
             feedback = point.get(LIGHT_KEY_FEEDBACK, {})
@@ -843,6 +922,23 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             PROFILE_KEY_ID: profile_id,
             PROFILE_KEY_NAME: profile_name,
         }
+        self._add_light_points(profile, user_input, errors)
+        if errors:
+            return errors, None
+        if extras := user_input.get(
+            LIGHT_ENTITIES, (current_profile or {}).get(LIGHT_ENTITIES)
+        ):
+            profile[LIGHT_ENTITIES] = extras
+        try:
+            return {}, validate_light_profile(profile)
+        except (ValueError, vol.Invalid):
+            return {LIGHT_ENTITIES: "invalid_light_entities"}, None
+
+    @staticmethod
+    def _add_light_points(
+        profile: dict[str, Any], user_input: dict[str, Any], errors: dict[str, str]
+    ) -> None:
+        """Map command and feedback symbols and report invalid fields."""
         for key in LIGHT_POINT_KEYS:
             symbol = user_input.get(f"{key}_symbol", "").strip()
             feedback = user_input.get(f"{key}_feedback_symbol", "").strip()
@@ -875,4 +971,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                     errors[f"{key}_max"] = "invalid_range"
                 point.update({PROFILE_KEY_MIN: minimum, PROFILE_KEY_MAX: maximum})
             profile[key] = point
-        return (errors, None) if errors else (errors, validate_light_profile(profile))
+        rgb = [
+            profile[key]["name"].casefold() for key in LIGHT_RGB_KEYS if key in profile
+        ]
+        if rgb and len(set(rgb)) != len(LIGHT_RGB_KEYS):
+            errors["red_symbol"] = "invalid_rgb"

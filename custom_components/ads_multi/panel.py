@@ -35,6 +35,7 @@ from .const import (
     CONF_VARIABLES,
     DEFAULT_PORT,
     DOMAIN,
+    LIGHT_ENTITIES,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
     PROFILE_TYPE_LIGHT,
@@ -50,7 +51,12 @@ from .light_profiles import (
     validate_light_template,
     validate_light_templates,
 )
-from .managed_entities import managed_rows, registered_ids, variable_platforms
+from .managed_entities import (
+    managed_rows,
+    registered_ids,
+    remove_retired_lights,
+    variable_platforms,
+)
 from .route_settings import route_settings, update_route_settings
 from .settings import async_export_settings_to_yaml, validate_variables
 from .symbols import MAX_PREVIEW_SYMBOLS
@@ -154,9 +160,14 @@ def _configuration_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str,
     registry = er.async_get(hass)
     entities = managed_rows(configuration)
     for row in entities:
-        row["entity_ids"] = registered_ids(
-            registry, entry.entry_id, row["id"], row["platforms"]
-        )
+        members = row.pop("members", None)
+        if members is None:
+            members = [(row["id"], platform) for platform in row["platforms"]]
+        row["entity_ids"] = [
+            entity_id
+            for key, platform in members
+            for entity_id in registered_ids(registry, entry.entry_id, key, (platform,))
+        ]
         row["available"] = any(
             (state := hass.states.get(entity_id)) is not None
             and state.state not in {"unavailable", "unknown"}
@@ -410,7 +421,10 @@ async def _save_lights(
             if LIGHT_MAPPING in draft:
                 supplied = draft[LIGHT_MAPPING]
                 supplied = vol.Schema(
-                    {key: vol.Any(dict, None) for key in LIGHT_POINT_KEYS}
+                    {
+                        **{key: vol.Any(dict, None) for key in LIGHT_POINT_KEYS},
+                        LIGHT_ENTITIES: vol.Any(list, None),
+                    }
                 )(supplied)
                 fields = {**fields, **supplied}
                 fields = {
@@ -435,6 +449,7 @@ async def _save_lights(
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_DEVICE_PROFILES: profiles}
     )
+    remove_retired_lights(hass, entry.entry_id, current, profiles)
     connection.send_result(
         msg["id"], {**_configuration_payload(hass, entry), "saved": len(saved)}
     )
@@ -616,7 +631,17 @@ async def _remove_items(
             if ("template", item[PROFILE_KEY_NAME]) not in targets
         ]
     hass.config_entries.async_update_entry(entry, options=options)
+    if any(kind == "light" for kind, _ in targets):
+        remove_retired_lights(
+            hass,
+            entry.entry_id,
+            configuration["lights"],
+            options[CONF_DEVICE_PROFILES],
+        )
     for target in targets & rows.keys():
         row = rows[target]
-        _remove_registered_entities(hass, entry.entry_id, row["id"], row["platforms"])
+        if row["kind"] == "variable":
+            _remove_registered_entities(
+                hass, entry.entry_id, row["id"], row["platforms"]
+            )
     connection.send_result(msg["id"], _configuration_payload(hass, entry))

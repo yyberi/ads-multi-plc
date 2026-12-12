@@ -14,6 +14,7 @@ from homeassistant.components.frontend import DATA_PANELS
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pyads.symbol import AdsSymbol
 
@@ -231,6 +232,7 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = self.enterContext(TemporaryDirectory())
         self.hass = HomeAssistant(self.directory)
+        await dr.async_load(self.hass)
         await er.async_load(self.hass)
         self.hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
         self.hass.config.components.add("frontend")
@@ -610,6 +612,103 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(updated["lights"][0]["id"], hall["id"])
         self.assertEqual(updated["lights"][0]["name"], "Entrance")
+
+    async def test_light_template_extra_entities_and_rgb_round_trip(self):
+        template = {
+            "name": "RGB",
+            "mapping": {
+                "on_off": {"name": "on"},
+                "red": {"name": "r", "type": "BYTE", "feedback": {"name": "actualR"}},
+                "green": {"name": "g", "type": "BYTE"},
+                "blue": {"name": "b", "type": "BYTE"},
+                "entities": [
+                    {
+                        "kind": "sensor",
+                        "friendly_name": "Runtime",
+                        "name": "seconds",
+                        "type": "DWORD",
+                        "unit": "s",
+                    },
+                    {
+                        "kind": "button",
+                        "friendly_name": "Reset",
+                        "name": "reset",
+                        "type": "BOOL",
+                    },
+                ],
+            },
+        }
+        original = await self.send("configuration")
+        saved = await self.send(
+            "save_template", revision=original["revision"], template=template
+        )
+        result = await self.send(
+            "save_lights",
+            revision=saved["revision"],
+            template="RGB",
+            lights=[
+                {"name": "Hall", "base": "Lights[1]"},
+                {"name": "Porch", "base": "Lights[2]", "mapping": {"entities": None}},
+            ],
+        )
+        hall, porch = result["lights"]
+        self.assertEqual(hall["red"]["feedback"]["name"], "Lights[1].actualR")
+        self.assertEqual(hall["blue"]["max"], 255)
+        self.assertEqual(
+            [item["name"] for item in hall["entities"]],
+            ["Lights[1].seconds", "Lights[1].reset"],
+        )
+        self.assertEqual(
+            result["entities"][0]["platforms"], ("light", "sensor", "button")
+        )
+        self.assertNotIn("entities", porch)
+        restored = _validate_import_payload(_entry_to_export_payload(self.entry))
+        self.assertEqual(restored["device_profiles"], result["lights"])
+        self.assertEqual(restored["light_templates"], result["templates"])
+
+        flow = AdsMultiOptionsFlow()
+        flow._device_profiles = result["lights"]
+        defaults = flow._light_form_defaults(hall)
+        data = flow._light_form_schema({}, defaults)(defaults)
+        errors, updated = flow._validate_and_build_light_profile(data, "Hall")
+        self.assertEqual(errors, {})
+        self.assertEqual(updated, hall)
+        data["blue_symbol"] = ""
+        errors, _ = flow._validate_and_build_light_profile(data, "Hall")
+        self.assertIn("red_symbol", errors)
+
+    async def test_invalid_light_mappings_leave_the_configuration_unchanged(self):
+        original = await self.send("configuration")
+        sensor = {
+            "kind": "sensor",
+            "friendly_name": "Cycles",
+            "name": "count",
+            "type": "DINT",
+        }
+        for invalid in (
+            {"red": {"name": "r"}},
+            {"red": {"name": "r"}, "green": {"name": "g"}, "blue": {"name": "R"}},
+            {"entities": [sensor, sensor]},
+            {"entities": [{**sensor, "type": "BOOL"}]},
+            {"entities": [{**sensor, "kind": "button"}]},
+            {"entities": [{**sensor, "kind": "button", "type": "BOOL", "name": "on"}]},
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+            ):
+                await self.send(
+                    "save_lights",
+                    revision=original["revision"],
+                    lights=[
+                        {"name": "Valid", "mapping": {"on_off": {"name": "ok"}}},
+                        {
+                            "name": "Invalid",
+                            "mapping": {"on_off": {"name": "on"}, **invalid},
+                        },
+                    ],
+                )
+            self.assertEqual(self.entry.options, {})
 
     async def test_catalog_cache_and_preview_only_use_selected_published_values(self):
         plc = Mock()

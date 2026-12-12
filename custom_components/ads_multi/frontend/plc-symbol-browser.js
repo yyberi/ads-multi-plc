@@ -6,10 +6,11 @@ const DOMAIN = "ads_multi";
 const API = DOMAIN + "/symbol_browser/";
 const HA_SETTINGS = "/config/integrations/integration/ads_multi";
 const TABS = ["controllers", "entities", "templates", "symbols", "diagnostics"];
-const ROLES = ["on_off", "brightness", "color_temp"];
+const RGB = ["red", "green", "blue"];
+const ROLES = ["on_off", "brightness", "color_temp", ...RGB];
 const NUMERIC_TYPES = ["BYTE", "WORD", "DWORD", "INT", "DINT", "REAL", "LREAL"];
 const VARIABLE_TYPES = ["BOOL", ...NUMERIC_TYPES, "STRING", "TIME"];
-const RANGES = { brightness: [0, 100], color_temp: [2700, 6500] };
+const RANGES = { brightness: [0, 100], color_temp: [2700, 6500], red: [0, 255], green: [0, 255], blue: [0, 255] };
 const MAX_BATCH = 100;
 const ENTITY_PAGE_SIZE = 12;
 const EXAMPLE_MAPPING = {
@@ -25,22 +26,21 @@ function fullPath(base, name) {
 }
 
 function resolveMapping(mapping, base) {
-  return Object.fromEntries(Object.entries(mapping).map(([role, point]) => [
-    role,
-    {
-      ...point, name: fullPath(base, point.name),
-      ...(point.feedback ? { feedback: { ...point.feedback, name: fullPath(base, point.feedback.name) } } : {}),
-    },
-  ]));
+  const resolve = (point) => ({ ...point, name: fullPath(base, point.name) });
+  const result = {};
+  for (const role of ROLES) {
+    const point = mapping[role];
+    if (!point) continue;
+    result[role] = resolve(point);
+    if (point.feedback) result[role].feedback = resolve(point.feedback);
+  }
+  if (mapping.entities) result.entities = mapping.entities.map(resolve);
+  return result;
 }
 
 function makeEditor(mode, profile = {}) {
-  const mapping = Object.fromEntries(ROLES.filter((key) => profile[key]).map((key) => [key, profile[key]]));
+  const mapping = Object.fromEntries([...ROLES, "entities"].filter((key) => profile[key]).map((key) => [key, profile[key]]));
   return { mode, id: profile.id, name: profile.name || "", base: "", template: "", mapping: structuredClone(mapping), items: [] };
-}
-
-function checkType(role, type) {
-  return role === "on_off" ? type === "BOOL" : NUMERIC_TYPES.includes(type);
 }
 
 function installLink(label, href, glyph) {
@@ -605,7 +605,10 @@ class AdsMultiManager extends HTMLElement {
     check.disabled = !check.checked && this.selected.size >= MAX_BATCH;
     const status = element("span", { class: "status" });
     this.availability.push([status, row]);
-    const platforms = row.platforms.map((type) => this.t(type)).join(" · ") || "—";
+    const platforms = [...new Set(row.platforms)].map((type) => {
+      const count = row.platforms.filter((platform) => platform === type).length;
+      return this.t(type) + (count > 1 ? " × " + count : "");
+    }).join(" · ") || "—";
     const index = [...row.path.matchAll(/\[(-?\d+(?:\s*,\s*-?\d+)*)\]/g)].at(-1)?.[1] || "—";
     return element("tr", {},
       element("td", {}, check),
@@ -657,7 +660,7 @@ class AdsMultiManager extends HTMLElement {
       element("div", { class: "actions" }, button(this.t("newTemplate"), () => this.openEditor("template"), { class: "primary" }, "plus")),
       templateList.length ? element("ul", { class: "template-list" }, templateList.map((template) => element("li", {},
         element("div", {}, element("strong", {}, template.name),
-          element("small", { class: "path" }, Object.values(template.mapping).map((field) => field.name).join(" · "))),
+          element("small", { class: "path" }, Object.values(template.mapping).flat().map((field) => field.name).join(" · "))),
         button(this.t("edit"), () => this.openEditor("template", template), { class: "small" }),
         button(this.t("delete"), () => this.confirmRemove([{ kind: "template", id: template.name, name: template.name }]), { class: "small danger" }))))
         : element("p", { class: "hint" }, this.t("noTemplates")));
@@ -835,7 +838,7 @@ class AdsMultiManager extends HTMLElement {
       button(this.t("example"), () => {
         editor.mapping = structuredClone(EXAMPLE_MAPPING);
         this.render();
-      }, { disabled: ROLES.some((role) => editor.mapping[role]?.name || editor.mapping[role]?.feedback?.name) }),
+      }, { disabled: editor.mapping.entities?.length || ROLES.some((role) => editor.mapping[role]?.name || editor.mapping[role]?.feedback?.name) }),
       this.mappingFields(editor.mapping, { relative: true }));
   }
 
@@ -895,42 +898,107 @@ class AdsMultiManager extends HTMLElement {
 
   mappingFields(mapping, { relative = false } = {}) {
     const group = element("fieldset", {}, element("legend", {}, this.t("mapping")));
-    for (const role of ROLES) {
-      const point = mapping[role] ||= {};
-      const feedback = point.feedback ||= {};
-      point.type ||= role === "on_off" ? "BOOL" : "INT";
-      feedback.type ||= point.type;
-      const section = element("div", { class: "mapping-role" }, element("h3", {}, this.t(role)));
-      for (const [signal, key] of [[point, "command"], [feedback, "feedback"]]) {
-        const kinds = role === "on_off" ? ["BOOL"] : NUMERIC_TYPES;
-        const type = select(signal.type,
-          kinds.map((kind) => [kind, kind]), (kind) => { signal.type = kind; }, this.t(key) + " " + this.t("type"));
-        const input = text(signal.name, (name) => {
-          signal.name = name;
-          const path = relative && this.editor.base ? fullPath(this.editor.base.trim(), name) : name;
-          const symbol = this.catalogs.get(this.entryId)?.symbols.find((item) => item.name === path);
-          if (checkType(role, symbol?.supported_type)) {
-            signal.type = symbol.supported_type;
-            type.value = signal.type;
-          }
-        }, { placeholder: this.t(key === "command" ? "path" : "sameAsCommand") });
-        const picker = this.withPicker(this.t(key), input, {
-          relative, scope: () => relative ? this.editor.base.trim() : "",
-          accepts: (symbol) => checkType(role, symbol.supported_type),
-          onPick: ({ symbol }) => { signal.type = symbol.supported_type; type.value = signal.type; },
-        });
-        section.append(element("div", { class: "signal" }, picker, field(this.t("type"), type)));
-      }
-      if (RANGES[role]) {
-        for (const [index, bound] of ["min", "max"].entries()) {
-          const input = element("input", { type: "number", step: "any", oninput: (event) => { point[bound] = event.target.value; } });
-          input.value = point[bound] ?? RANGES[role][index];
-          section.append(field(this.t(bound), input));
+    mapping.on_off ||= {};
+    group.append(this.lightPoint("on_off", mapping.on_off, relative));
+    const controls = element("div", { class: "actions light-options" });
+    group.append(controls);
+    for (const [label, roles] of [["brightness", ["brightness"]], ["color_temp", ["color_temp"]], ["rgb", RGB]]) {
+      const section = element("div", {});
+      const points = roles.map((role) => mapping[role] || {});
+      const toggle = element("input", { type: "checkbox" });
+      toggle.checked = roles.some((role) => Boolean(mapping[role]));
+      const update = () => {
+        section.replaceChildren();
+        for (const [i, role] of roles.entries()) {
+          if (toggle.checked) {
+            mapping[role] = points[i];
+            section.append(this.lightPoint(role, points[i], relative));
+          } else delete mapping[role];
         }
-      }
+      };
+      toggle.addEventListener("change", update);
+      controls.append(element("label", { class: "check-field" }, toggle, this.t(label)));
       group.append(section);
+      update();
     }
+    group.append(this.extraEntities(mapping, relative));
     return group;
+  }
+
+  lightPoint(role, point, relative) {
+    const feedback = point.feedback ||= {};
+    const kinds = role === "on_off" ? ["BOOL"] : NUMERIC_TYPES;
+    point.type ||= role === "on_off" ? "BOOL" : RGB.includes(role) ? "BYTE" : "INT";
+    feedback.type ||= point.type;
+    const section = element("div", { class: "mapping-role" }, element("h3", {}, this.t(role)),
+      this.signalField(point, "command", kinds, relative),
+      this.signalField(feedback, "feedback", kinds, relative));
+    if (RANGES[role]) {
+      for (const [index, bound] of ["min", "max"].entries()) {
+        const input = element("input", { type: "number", step: "any", oninput: (event) => { point[bound] = event.target.value; } });
+        input.value = point[bound] ?? RANGES[role][index];
+        section.append(field(this.t(bound), input));
+      }
+    }
+    return section;
+  }
+
+  signalField(signal, key, kinds, relative) {
+    const type = select(signal.type, kinds.map((kind) => [kind, kind]),
+      (kind) => { signal.type = kind; }, this.t(key) + " " + this.t("type"));
+    const accepts = (symbol) => kinds.includes(symbol?.supported_type);
+    const setType = (symbol) => { signal.type = symbol.supported_type; type.value = signal.type; };
+    const input = text(signal.name, (name) => {
+      signal.name = name;
+      const path = relative && this.editor.base ? fullPath(this.editor.base.trim(), name) : name;
+      const symbol = this.catalogs.get(this.entryId)?.symbols.find((item) => item.name === path);
+      if (accepts(symbol)) setType(symbol);
+    }, { required: key !== "feedback", placeholder: this.t(key === "feedback" ? "sameAsCommand" : "path") });
+    const picker = this.withPicker(this.t(key), input, {
+      relative, scope: () => relative ? this.editor.base.trim() : "", accepts,
+      onPick: ({ symbol }) => setType(symbol),
+    });
+    return element("div", { class: "signal" }, picker, field(this.t("type"), type));
+  }
+
+  extraEntities(mapping, relative) {
+    const entities = mapping.entities ||= [];
+    const list = element("div", {});
+    const renderRow = (item) => {
+      const sensor = item.kind === "sensor";
+      const name = text(item.friendly_name, (value) => { item.friendly_name = value; }, { required: true });
+      const row = element("div", { class: "light-extra" },
+        element("div", { class: "card-heading" }, element("h3", {}, this.t(item.kind)),
+          button(this.t("remove"), () => {
+            entities.splice(entities.indexOf(item), 1);
+            row.remove();
+          }, { class: "small" }, "close")),
+        field(this.t("entityName"), name),
+        this.signalField(item, "path", sensor ? NUMERIC_TYPES : ["BOOL"], relative));
+      if (sensor) {
+        const asyncRead = element("input", { type: "checkbox", onchange: () => { item.async_read = asyncRead.checked; } });
+        asyncRead.checked = Boolean(item.async_read);
+        row.append(field(this.t("unit"), text(item.unit, (value) => { item.unit = value; }, { placeholder: this.t("unitHint") })),
+          field(this.t("statistics"), select(item.state_class || "", [["", this.t("noStatistics")],
+            ["total", this.t("total")], ["total_increasing", this.t("resettable")]],
+          (value) => { if (value) item.state_class = value; else delete item.state_class; }, this.t("statistics"))),
+          element("label", { class: "check-field" }, asyncRead, this.t("asyncRead")));
+      } else {
+        row.append(element("p", { class: "hint" }, this.t("buttonHelp")));
+      }
+      list.append(row);
+      return name;
+    };
+    const add = (kind) => {
+      const item = { kind, type: kind === "sensor" ? "DINT" : "BOOL" };
+      entities.push(item);
+      renderRow(item).focus();
+    };
+    entities.forEach(renderRow);
+    return element("section", { class: "light-extras" }, element("h3", {}, this.t("extras")), list,
+      element("div", { class: "actions" },
+        button(this.t("addSensor"), () => add("sensor"), {}, "plus"),
+        button(this.t("addButton"), () => add("button"), {}, "plus")));
   }
 
   cleanMapping(mapping, override = false) {
@@ -953,6 +1021,8 @@ class AdsMultiManager extends HTMLElement {
         result[role].max = point.max === "" ? high : point.max ?? high;
       }
     }
+    if (mapping.entities?.length) result.entities = mapping.entities;
+    else if (override) result.entities = null;
     return result;
   }
 

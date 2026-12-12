@@ -1,0 +1,271 @@
+"""Exercise light devices with real Home Assistant platforms and simulated ADS I/O."""
+
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import MappingProxyType
+from unittest.mock import Mock, call, patch
+
+import pyads
+from homeassistant import config_entries, loader
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry, entity_registry, frame
+
+from custom_components import ads_multi
+from custom_components.ads_multi.const import CONFIG_ENTRY_MINOR_VERSION, DOMAIN
+from custom_components.ads_multi.light_profiles import validate_light_profile
+
+
+class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        hass = self.hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
+        loader.async_setup(hass)
+        frame.async_setup(hass)
+        hass.config.skip_pip = True
+        path = Path(ads_multi.__file__).parent
+        hass.data[loader.DATA_INTEGRATIONS][DOMAIN] = loader.Integration(
+            hass,
+            ads_multi.__name__,
+            path,
+            json.loads((path / "manifest.json").read_text()),
+            {item.name for item in path.iterdir()},
+        )
+        hass.config.components.add(DOMAIN)
+        await device_registry.async_load(hass)
+        await entity_registry.async_load(hass)
+        hass.config_entries = config_entries.ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
+        await ads_multi.async_setup(hass, {})
+        self.plc = Mock()
+        self.plc.add_device_notification.side_effect = [
+            (index, 0) for index in range(1, 16)
+        ]
+        self.plc.notification.return_value = lambda callback: callback
+        self.samples = {
+            "on": True,
+            "seconds": 7200,
+            "cycles": 42,
+            "actualRed": 128,
+            "green": 50,
+            "blue": 0.0,
+            "kelvin": 3000,
+            "dim": 80,
+        }
+        self.plc.read_by_name.side_effect = lambda name, _: self.samples[name]
+        self.enterContext(
+            patch.object(ads_multi, "create_plc_connection", return_value=self.plc)
+        )
+        self.enterContext(
+            patch.object(ads_multi, "resolve_local_ip", return_value="192.0.2.20")
+        )
+
+    async def asyncTearDown(self):
+        await self.hass.async_stop(force=True)
+
+    async def setup_light(self, **mapping):
+        profile = validate_light_profile(
+            {
+                "profile_type": "light",
+                "id": "hall",
+                "name": "Hall",
+                "on_off": {"name": "on"},
+                **mapping,
+            }
+        )
+        entry = config_entries.ConfigEntry(
+            data={
+                "plc_name": "PLC",
+                "ams_net_id": "192.0.2.1.1.1",
+                "ip_address": "192.0.2.1",
+            },
+            discovery_keys=MappingProxyType({}),
+            domain=DOMAIN,
+            minor_version=CONFIG_ENTRY_MINOR_VERSION,
+            options={"device_profiles": [profile]},
+            source=config_entries.SOURCE_USER,
+            subentries_data=(),
+            title="PLC",
+            unique_id="192.0.2.1.1.1",
+            version=1,
+        )
+        await self.hass.config_entries.async_add(entry)
+        await self.hass.async_block_till_done()
+        return entry
+
+    async def test_rgb_with_dimming_kelvin_and_separate_feedback(self):
+        entry = await self.setup_light(
+            red={"name": "red", "type": "BYTE", "feedback": {"name": "actualRed"}},
+            green={"name": "green", "max": 100},
+            blue={"name": "blue", "type": "REAL", "max": 1},
+            brightness={"name": "dim"},
+            color_temp={"name": "kelvin"},
+        )
+        state = self.hass.states.get("light.hall")
+        self.assertEqual(
+            set(state.attributes["supported_color_modes"]), {"rgb", "color_temp"}
+        )
+        self.assertEqual(state.attributes["brightness"], 204)
+        await self.hass.services.async_call(
+            "light",
+            "turn_on",
+            {"entity_id": "light.hall", "rgb_color": [255, 0, 255], "brightness": 51},
+            blocking=True,
+        )
+        self.assertEqual(
+            self.plc.write_by_name.call_args_list,
+            [
+                call("dim", 20, pyads.PLCTYPE_INT),
+                call("red", 255, pyads.PLCTYPE_BYTE),
+                call("green", 0, pyads.PLCTYPE_INT),
+                call("blue", 1.0, pyads.PLCTYPE_REAL),
+                call("on", True, pyads.PLCTYPE_BOOL),
+            ],
+        )
+        state = self.hass.states.get("light.hall")
+        self.assertEqual(state.attributes["color_mode"], "rgb")
+        self.assertEqual(state.attributes["rgb_color"], (128, 0, 255))
+        await self.hass.services.async_call(
+            "light",
+            "turn_on",
+            {"entity_id": "light.hall", "color_temp_kelvin": 4000},
+            blocking=True,
+        )
+        self.assertEqual(
+            self.hass.states.get("light.hall").attributes["color_mode"], "color_temp"
+        )
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        coordinator.async_set_updated_data({**coordinator.data, "actualRed": 10})
+        self.assertEqual(
+            self.hass.states.get("light.hall").attributes["rgb_color"], (10, 0, 255)
+        )
+
+    async def test_edit_preserves_device_and_removes_only_retired_entities(self):
+        sensor = {
+            "kind": "sensor",
+            "friendly_name": "Runtime",
+            "name": "seconds",
+            "type": "DWORD",
+            "unit": "s",
+        }
+        reset = {
+            "kind": "button",
+            "friendly_name": "Reset",
+            "name": "resetTime",
+            "type": "BOOL",
+        }
+        entry = await self.setup_light(entities=[sensor, reset])
+        registry = entity_registry.async_get(self.hass)
+        device_id = registry.async_get("light.hall").device_id
+        runtime = registry.async_get("sensor.hall_runtime")
+        profile = {
+            **entry.options["device_profiles"][0],
+            "name": "Entrance",
+            "entities": [{**sensor, "friendly_name": "Hours on"}],
+        }
+        self.hass.config_entries.async_update_entry(
+            entry, options={"device_profiles": [profile]}
+        )
+        await self.hass.async_block_till_done()
+        self.assertIsNone(registry.async_get("button.hall_reset"))
+        self.assertEqual(registry.async_get("light.hall").device_id, device_id)
+        self.assertEqual(registry.async_get("sensor.hall_runtime").id, runtime.id)
+        self.assertEqual(
+            device_registry.async_get(self.hass).async_get(device_id).name, "Entrance"
+        )
+        self.assertEqual(self.hass.states.get("sensor.hall_runtime").state, "7200")
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_on_off_light_with_two_counters_and_independent_resets(self):
+        entry = await self.setup_light(
+            entities=[
+                {
+                    "kind": "sensor",
+                    "friendly_name": "Runtime",
+                    "name": "seconds",
+                    "type": "DWORD",
+                    "state_class": "total_increasing",
+                    "unit": "s",
+                },
+                {
+                    "kind": "button",
+                    "friendly_name": "Reset runtime",
+                    "name": "resetTime",
+                    "type": "BOOL",
+                },
+                {
+                    "kind": "sensor",
+                    "friendly_name": "Cycles",
+                    "name": "cycles",
+                    "type": "DINT",
+                    "async_read": True,
+                },
+                {
+                    "kind": "button",
+                    "friendly_name": "Reset cycles",
+                    "name": "resetCycles",
+                    "type": "BOOL",
+                },
+            ]
+        )
+        registry = entity_registry.async_get(self.hass)
+        light = registry.async_get("light.hall")
+        self.assertEqual(
+            self.hass.states.get("light.hall").attributes["supported_color_modes"],
+            ["onoff"],
+        )
+        self.assertIsNotNone(light.device_id)
+        self.assertEqual(
+            {
+                entity.entity_id
+                for entity in entity_registry.async_entries_for_device(
+                    registry, light.device_id
+                )
+            },
+            {
+                "light.hall",
+                "sensor.hall_runtime",
+                "sensor.hall_cycles",
+                "button.hall_reset_runtime",
+                "button.hall_reset_cycles",
+            },
+        )
+        runtime = self.hass.states.get("sensor.hall_runtime")
+        self.assertEqual(runtime.attributes["device_class"], "duration")
+        self.assertEqual(runtime.attributes["state_class"], "total_increasing")
+        self.assertEqual(runtime.state, "7200")
+        self.assertEqual(self.hass.states.get("sensor.hall_cycles").state, "42")
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        self.assertEqual(
+            {point["name"]: point["async_read"] for point in coordinator.read_points},
+            {"seconds": False, "cycles": True, "on": True},
+        )
+        self.plc.write_by_name.assert_not_called()
+        for key in ("runtime", "cycles"):
+            await self.hass.services.async_call(
+                "button",
+                "press",
+                {"entity_id": f"button.hall_reset_{key}"},
+                blocking=True,
+            )
+        self.assertEqual(
+            self.plc.write_by_name.call_args_list,
+            [
+                call("resetTime", True, pyads.PLCTYPE_BOOL),
+                call("resetCycles", True, pyads.PLCTYPE_BOOL),
+            ],
+        )
+        self.assertEqual(self.hass.states.get("sensor.hall_runtime").state, "7200")
+        self.samples["seconds"] = 0
+        await coordinator.async_refresh()
+        self.assertEqual(self.hass.states.get("sensor.hall_runtime").state, "0")
+        self.hass.config_entries.async_update_entry(
+            entry, options={"device_profiles": []}
+        )
+        await self.hass.async_block_till_done()
+        self.assertFalse(
+            entity_registry.async_entries_for_device(registry, light.device_id)
+        )
+        self.assertIsNone(
+            device_registry.async_get(self.hass).async_get(light.device_id)
+        )

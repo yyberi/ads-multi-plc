@@ -6,7 +6,6 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from homeassistant.helpers.entityfilter import FILTER_SCHEMA
-from homeassistant.util.file import WriteError
 from homeassistant.util.yaml import load_yaml
 
 from custom_components.ads_multi.homekit_export import ExportError, _settings, _write
@@ -120,18 +119,59 @@ class HomeKitFileTests(unittest.TestCase):
             _settings(self.directory, {**settings, "enabled": True})
         self.assertFalse(self.export.exists())
 
-    def test_link_write_failure_restores_export(self):
-        def fail_for_bridge(path, content):
-            if path == self.source:
-                raise WriteError("simulated failure")
-            _write(path, content)
+    def test_manual_edit_during_export_aborts_link_and_restores_previous_list(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                if not enabled:
+                    self.save("light.house")
+                original = self.export.read_bytes() if self.export.exists() else None
+                edited = self.source.read_bytes() + b"# New manual setting\r\n"
 
-        original = self.source.read_bytes()
+                def edit_after_export(path, content):
+                    _write(path, content)
+                    if path == self.export and "button.reset" in content:
+                        self.source.write_bytes(edited)
+
+                with (
+                    patch(
+                        "custom_components.ads_multi.homekit_export._write",
+                        side_effect=edit_after_export,
+                    ),
+                    self.assertRaisesRegex(ExportError, "hkChanged"),
+                ):
+                    self.save("button.reset", enabled=enabled)
+                self.assertEqual(self.source.read_bytes(), edited)
+                if original is None:
+                    self.assertFalse(self.export.exists())
+                else:
+                    self.assertEqual(self.export.read_bytes(), original)
+
+    def test_rollback_preserves_concurrent_edits_to_both_files(self):
+        self.save("light.house")
+        edited_source = self.source.read_bytes() + b"# Edited\n"
+        edited_export = b"- light.custom\n"
+
+        def edit_both(path, content):
+            _write(path, content)
+            if path == self.export and "button.reset" in content:
+                self.source.write_bytes(edited_source)
+                self.export.write_bytes(edited_export)
+
         with (
             patch(
                 "custom_components.ads_multi.homekit_export._write",
-                side_effect=fail_for_bridge,
+                side_effect=edit_both,
             ),
+            self.assertRaisesRegex(ExportError, "hkChanged"),
+        ):
+            self.save("button.reset", enabled=False)
+        self.assertEqual(self.source.read_bytes(), edited_source)
+        self.assertEqual(self.export.read_bytes(), edited_export)
+
+    def test_link_write_failure_restores_export(self):
+        original = self.source.read_bytes()
+        with (
+            patch.object(Path, "replace", side_effect=OSError("simulated failure")),
             self.assertRaisesRegex(ExportError, "hkFile"),
         ):
             self.save("light.house")

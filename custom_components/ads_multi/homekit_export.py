@@ -8,6 +8,7 @@ import logging
 from asyncio import Lock
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
@@ -217,6 +218,11 @@ def _write(path: Path, content: str) -> None:
     write_utf8_file_atomic(str(path), content, private=True)
 
 
+def _check_contents(path: Path, expected: str | None) -> None:
+    if _read(path) != expected:
+        raise ExportError(HK_CHANGED)
+
+
 def _update(
     directory: Path,
     bridge: Bridge,
@@ -227,24 +233,38 @@ def _update(
 ) -> None:
     source, target = directory / _BRIDGE, directory / _EXPORT
     updated = bridge.render(enabled=enabled)
-    if updated != bridge.source:
-        if _bridge(updated).enabled != enabled:
-            raise ExportError(HK_FORMAT)
-        backup = directory / "homekit.yaml.ads_multi.bak"
-        if _read(backup) is None:
-            _write(backup, bridge.source)
-    if _read(source) != bridge.source or _read(target) != previous:
-        raise ExportError(HK_CHANGED)
-    if generated != previous:
-        _write(target, generated)
-    if updated != bridge.source:
+
+    def write_export() -> None:
+        _check_contents(source, bridge.source)
+        _check_contents(target, previous)
+        if generated != previous:
+            _write(target, generated)
+
+    if updated == bridge.source:
+        write_export()
+        return
+    if _bridge(updated).enabled != enabled:
+        raise ExportError(HK_FORMAT)
+    backup = directory / "homekit.yaml.ads_multi.bak"
+    if _read(backup) is None:
+        _write(backup, bridge.source)
+
+    # Finish writing and flushing before comparing the administrator's file.
+    # Only the same-filesystem rename follows the final check.
+    with TemporaryDirectory(dir=directory) as staging:
+        staged = Path(staging) / _BRIDGE
+        _write(staged, updated)
+        write_export()
         try:
-            _write(source, updated)
-        except WriteError:
-            if previous is None:
-                target.unlink(missing_ok=True)
-            elif previous != generated:
-                _write(target, previous)
+            _check_contents(target, generated)
+            _check_contents(source, bridge.source)
+            staged.replace(source)
+        except (ExportError, OSError, UnicodeError):
+            if generated != previous and _read(target) == generated:
+                if previous is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    _write(target, previous)
             raise
 
 

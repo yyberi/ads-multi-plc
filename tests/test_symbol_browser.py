@@ -716,6 +716,60 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertEqual(reloads, [{second.entity_id}])
 
+    async def test_homekit_pending_removal_survives_restart_and_allows_reselection(
+        self,
+    ):
+        switch = await self.export_switch()
+        source = Path(self.directory, "homekit.yaml")
+        target = Path(self.directory, "homekit_ads.yaml")
+        enabled = source.read_text()
+        original = target.read_bytes()
+        source.write_text("[")
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            er.async_get(self.hass).async_remove(switch.entity_id)
+            await self.hass.async_block_till_done()
+            restored = self.homekit_switch()
+            self.assertEqual(restored.id, switch.id)
+            restarted = homekit_export.HomeKitExport(self.hass)
+            await restarted.async_start()
+        self.assertEqual(target.read_bytes(), original)
+
+        source.write_text(enabled)
+        view = await restarted.async_settings()
+        self.assertEqual(view["selected"], [])
+        self.assertNotIn(switch.id, target.read_text())
+        await restarted.async_settings(
+            {
+                "enabled": True,
+                "selected": [restored.entity_id],
+                "revision": view["revision"],
+            }
+        )
+        again = homekit_export.HomeKitExport(self.hass)
+        await again.async_start()
+        self.assertEqual(
+            (await again.async_settings())["selected"], [restored.entity_id]
+        )
+
+    async def test_homekit_failed_export_write_keeps_removal_until_next_start(self):
+        switch = await self.export_switch()
+        target = Path(self.directory, "homekit_ads.yaml")
+        original = target.read_bytes()
+        with (
+            patch.object(
+                homekit_export, "_write", side_effect=homekit_export.WriteError("busy")
+            ),
+            self.assertLogs(homekit_export.__name__, level="WARNING"),
+        ):
+            er.async_get(self.hass).async_remove(switch.entity_id)
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.homekit_switch().id, switch.id)
+        self.assertEqual(target.read_bytes(), original)
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertNotIn(switch.id, target.read_text())
+        self.assertEqual((await restarted.async_settings())["selected"], [])
+
     async def test_homekit_restart_retries_when_yaml_is_still_invalid(self):
         first, second = self.homekit_buttons()
         view = await self.send("homekit")

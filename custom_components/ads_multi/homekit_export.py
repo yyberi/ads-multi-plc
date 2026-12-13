@@ -18,6 +18,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entityfilter import BASE_FILTER_SCHEMA
 from homeassistant.helpers.start import async_at_start
+from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError, write_utf8_file_atomic
 
 from .const import DOMAIN
@@ -335,6 +336,10 @@ class HomeKitExport:
         self.lock = Lock()
         self.tracked: dict[str, str] = {}
         self._removed_ids: set[str] = set()
+        self._removals = Store[list[str]](
+            hass, 1, f"{DOMAIN}.homekit_removals", private=True, atomic_writes=True
+        )
+        self._saved_removals: set[str] | None = None
         self._sync_scheduled = False
         self._reload_pending: str | None = None
 
@@ -373,11 +378,24 @@ class HomeKitExport:
             json.dumps([settings["revision"], bindings]).encode()
         ).hexdigest()
 
+    async def _persist_removals(self) -> None:
+        """Keep removals durable independently of the two HomeKit YAML files."""
+        if self._saved_removals is None:
+            self._saved_removals = set(await self._removals.async_load() or [])
+            self._removed_ids.update(self._saved_removals)
+        while self._saved_removals != self._removed_ids:
+            # The registry listener may receive another removal during this write.
+            snapshot = self._removed_ids.copy()
+            await self._removals.async_save(sorted(snapshot))
+            self._saved_removals = snapshot
+
     async def _reconcile(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Resolve persisted IDs after every read, including changes during writes."""
         while True:
             bindings = settings["bindings"]
+            # Only discard a removal once the on-disk export no longer names it.
             self._removed_ids.intersection_update(bindings.values())
+            await self._persist_removals()
             if not bindings:
                 self.tracked = {}
                 if not settings["selected"]:
@@ -421,6 +439,7 @@ class HomeKitExport:
         self, *, starting: bool = False, retry_reload: bool = False
     ) -> dict[str, Any]:
         """Reconcile registry changes and let panel refresh retry failed reloads."""
+        await self._persist_removals()
         settings = await self.hass.async_add_executor_job(_settings, self.directory)
         result = await self._reconcile(settings)
         changed = settings["enabled"] and result["revision"] != settings["revision"]

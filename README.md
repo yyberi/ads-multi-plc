@@ -266,7 +266,13 @@ comment alongside the list. At startup ADS Manager follows those IDs through
 renames and drops deleted entities, even if a different PLC command now uses
 the old name. Removing a light, sensor or command button from the PLC settings
 also removes its ADS export selection, even when the PLC is offline. Select
-the entity again if you add it back.
+the entity again if you add it back. Home Assistant stores pending removals
+across restarts until ADS Manager can update the generated list.
+
+If you edit `homekit.yaml` while enabling or disabling export, ADS Manager
+checks for changes before replacing the file. If it detects an edit, it
+cancels the save and rolls back its own change to the generated list.
+Refresh the HomeKit tab before trying again.
 
 For an older generated list without registry IDs, ADS Manager
 removes the include and leaves the list on disk for reference. Select the

@@ -5,12 +5,17 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange
+from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 
 from .ads_connection import NUMERIC_BOUNDS
 from .const import (
+    CONF_DEVICE_PROFILES,
+    CONF_VARIABLES,
     DOMAIN,
     LIGHT_ENTITIES,
     LIGHT_KEY_ON_OFF,
@@ -18,13 +23,16 @@ from .const import (
     PROFILE_KEY_NAME,
     PROFILE_TYPE_LIGHT,
 )
-from .entity_profiles import get_profiles_by_type, light_extra_key
-from .helpers import entity_unique_id
+from .entity_profiles import ensure_profile_ids, get_profiles_by_type, light_extra_key
+from .helpers import effective_option, entity_unique_id
 from .sensor import SENSOR_TYPES
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
-    from homeassistant.helpers.entity_registry import EntityRegistry
+    from homeassistant.helpers.entity_registry import EntityRegistry, RegistryEntry
 
 
 def variable_platforms(variable: dict[str, Any]) -> tuple[str, ...]:
@@ -49,6 +57,47 @@ def light_members(profile: dict[str, Any]) -> list[tuple[str, str]]:
     ]
 
 
+def _remove_members(
+    hass: HomeAssistant, entry_id: str, members: set[tuple[str, str]]
+) -> None:
+    if not members:
+        return
+    registry = er.async_get(hass)
+    for key, platform in members:
+        for entity_id in registered_ids(registry, entry_id, key, (platform,)):
+            registry.async_remove(entity_id)
+
+
+@callback
+def async_track_variables(hass: HomeAssistant) -> None:
+    """Retire removed variable platforms even when a PLC is not loaded."""
+
+    def members(entry: ConfigEntry) -> set[tuple[str, str]]:
+        return {
+            (variable["name"], platform)
+            for variable in effective_option(entry, CONF_VARIABLES, []) or []
+            for platform in variable_platforms(variable)
+        }
+
+    known = {
+        entry.entry_id: members(entry)
+        for entry in hass.config_entries.async_entries(DOMAIN)
+    }
+
+    @callback
+    def changed(change: ConfigEntryChange, entry: ConfigEntry) -> None:
+        if entry.domain != DOMAIN:
+            return
+        if change == ConfigEntryChange.REMOVED:
+            known.pop(entry.entry_id, None)
+            return
+        previous = known.get(entry.entry_id, set())
+        current = known[entry.entry_id] = members(entry)
+        _remove_members(hass, entry.entry_id, previous - current)
+
+    async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, changed)
+
+
 def remove_retired_lights(
     hass: HomeAssistant,
     entry_id: str,
@@ -64,10 +113,7 @@ def remove_retired_lights(
             for member in light_members(profile)
         }
 
-    registry = er.async_get(hass)
-    for key, platform in members(previous) - members(current):
-        for entity_id in registered_ids(registry, entry_id, key, (platform,)):
-            registry.async_remove(entity_id)
+    _remove_members(hass, entry_id, members(previous) - members(current))
 
 
 def detach_legacy_light_devices(hass: HomeAssistant, entry_id: str) -> None:
@@ -130,6 +176,26 @@ def managed_rows(configuration: dict[str, Any]) -> list[dict[str, Any]]:
         for variable in configuration["variables"]
     ]
     return lights + variables
+
+
+def configured_entities(
+    registry: EntityRegistry, entry: ConfigEntry
+) -> Iterator[tuple[str, str, RegistryEntry | None]]:
+    """Yield the same configured PLC entities for the panel and HomeKit export."""
+    profiles = ensure_profile_ids(
+        effective_option(entry, CONF_DEVICE_PROFILES, []) or []
+    )
+    configuration = {
+        "lights": get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT),
+        "variables": effective_option(entry, CONF_VARIABLES, []) or [],
+    }
+    for row in managed_rows(configuration):
+        members = row.get("members") or [
+            (row["id"], platform) for platform in row["platforms"]
+        ]
+        for key, platform in members:
+            ids = registered_ids(registry, entry.entry_id, key, (platform,))
+            yield row["name"], platform, registry.async_get(ids[0]) if ids else None
 
 
 def registered_ids(

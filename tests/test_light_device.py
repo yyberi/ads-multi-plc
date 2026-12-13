@@ -9,14 +9,17 @@ from types import MappingProxyType
 from unittest.mock import Mock, call, patch
 
 import pyads
+import yaml
 from homeassistant import config_entries, loader
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry, entity_registry, frame
 
 from custom_components import ads_multi
 from custom_components.ads_multi.const import CONFIG_ENTRY_MINOR_VERSION, DOMAIN
+from custom_components.ads_multi.homekit_export import get_homekit_export
 from custom_components.ads_multi.light import AdsPlcLight
 from custom_components.ads_multi.light_profiles import validate_light_profile
+from custom_components.ads_multi.settings import async_import_settings_from_yaml
 
 
 class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
@@ -65,7 +68,7 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.hass.async_stop(force=True)
 
-    async def setup_light(self, *, other_profiles=(), **mapping):
+    async def setup_light(self, *, other_profiles=(), variables=(), **mapping):
         profile = validate_light_profile(
             {
                 "profile_type": "light",
@@ -84,7 +87,10 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             discovery_keys=MappingProxyType({}),
             domain=DOMAIN,
             minor_version=CONFIG_ENTRY_MINOR_VERSION,
-            options={"device_profiles": [profile, *other_profiles]},
+            options={
+                "device_profiles": [profile, *other_profiles],
+                "variables": list(variables),
+            },
             source=config_entries.SOURCE_USER,
             subentries_data=(),
             title="PLC",
@@ -94,6 +100,113 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.config_entries.async_add(entry)
         await self.hass.async_block_till_done()
         return entry
+
+    async def enable_homekit(self, selected):
+        root = Path(self.hass.config.config_dir)
+        (root / "homekit.yaml").write_text(
+            "- name: Home Assistant\n  filter:\n    include_entities: [light.manual]\n"
+        )
+        export = get_homekit_export(self.hass)
+        view = await export.async_settings()
+        await export.async_settings(
+            {"enabled": True, "selected": selected, "revision": view["revision"]}
+        )
+        path = root / "homekit_ads.yaml"
+        self.assertEqual(yaml.safe_load(path.read_text()), sorted(selected))
+        return path
+
+    async def test_options_remove_variable_revokes_homekit_even_after_readding(self):
+        switch = {
+            "name": "on",
+            "type": "BOOL",
+            "writable": True,
+            "friendly_name": "Relay",
+        }
+        entry = await self.setup_light(variables=[switch])
+        registry = entity_registry.async_get(self.hass)
+        registry.async_update_entity("switch.relay", new_entity_id="switch.renamed")
+        await self.hass.async_block_till_done()
+        path = await self.enable_homekit(["switch.renamed", "light.hall"])
+        options = self.hass.config_entries.options
+        menu = await options.async_init(entry.entry_id)
+        form = await options.async_configure(
+            menu["flow_id"], {"next_step_id": "remove_variable"}
+        )
+        await options.async_configure(form["flow_id"], {"variable_name": "on"})
+        await self.hass.async_block_till_done()
+        self.assertEqual(yaml.safe_load(path.read_text()), ["light.hall"])
+        self.assertIsNone(registry.async_get("switch.renamed"))
+        self.hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "variables": [switch]}
+        )
+        await self.hass.async_block_till_done()
+        self.assertIsNotNone(registry.async_get("switch.renamed"))
+        self.assertEqual(yaml.safe_load(path.read_text()), ["light.hall"])
+        self.assertEqual(
+            (await get_homekit_export(self.hass).async_settings())["selected"],
+            ["light.hall"],
+        )
+
+    async def test_options_remove_variable_while_plc_is_unloaded(self):
+        switch = {
+            "name": "on",
+            "type": "BOOL",
+            "writable": True,
+            "friendly_name": "Relay",
+        }
+        entry = await self.setup_light(variables=[switch])
+        path = await self.enable_homekit(["switch.relay"])
+        await self.hass.config_entries.async_unload(entry.entry_id)
+        options = self.hass.config_entries.options
+        menu = await options.async_init(entry.entry_id)
+        form = await options.async_configure(
+            menu["flow_id"], {"next_step_id": "remove_variable"}
+        )
+        await options.async_configure(form["flow_id"], {"variable_name": "on"})
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.options["variables"], [])
+        self.assertIsNone(
+            entity_registry.async_get(self.hass).async_get("switch.relay")
+        )
+        self.assertEqual(yaml.safe_load(path.read_text()), [])
+
+    async def test_yaml_import_removes_only_retired_variable_platforms(self):
+        level = {"name": "dim", "type": "INT", "writable": True}
+        switch = {
+            "name": "on",
+            "type": "BOOL",
+            "writable": True,
+            "friendly_name": "Relay",
+        }
+        entry = await self.setup_light(variables=[level, switch])
+        registry = entity_registry.async_get(self.hass)
+        sensor = registry.async_get("sensor.dim")
+        path = await self.enable_homekit(["number.dim", "sensor.dim", "switch.relay"])
+        await self.hass.config_entries.async_unload(entry.entry_id)
+        source = path.parent / "restore.yaml"
+        source.write_text(
+            yaml.safe_dump(
+                {
+                    "version": 1,
+                    "entries": [
+                        {
+                            **entry.data,
+                            "device_profiles": entry.options["device_profiles"],
+                            "variables": [{**level, "writable": False}],
+                        }
+                    ],
+                }
+            )
+        )
+        self.assertEqual(
+            await async_import_settings_from_yaml(self.hass, str(source)), (1, 0)
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(yaml.safe_load(path.read_text()), ["sensor.dim"])
+        self.assertIsNone(registry.async_get("switch.relay"))
+        self.assertIsNone(registry.async_get("number.dim"))
+        self.assertEqual(registry.async_get("sensor.dim").id, sensor.id)
+        self.assertIsNotNone(registry.async_get("light.hall"))
 
     async def test_nonfinite_feedback_does_not_block_light_setup_or_recovery(self):
         self.samples["kelvin"] = float("nan")

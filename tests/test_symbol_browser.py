@@ -11,12 +11,17 @@ from unittest.mock import AsyncMock, Mock, patch
 import pyads
 from homeassistant import loader
 from homeassistant.components.frontend import DATA_PANELS
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntryChange,
+    ConfigEntryState,
+)
 from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pyads.symbol import AdsSymbol
 
 from custom_components.ads_multi import async_setup, homekit_export
@@ -244,6 +249,7 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
             options={},
             state=ConfigEntryState.LOADED,
             pref_disable_new_entities=False,
+            disabled_by=None,
             data={
                 "plc_name": "PLC",
                 "ams_net_id": "192.0.2.1.1.1",
@@ -263,11 +269,13 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.hass.async_stop(force=True)
 
-    @staticmethod
-    def update_entry(entry, *, options, data=None):
+    def update_entry(self, entry, *, options, data=None):
         entry.options = options
         if data is not None:
             entry.data = data
+        async_dispatcher_send(
+            self.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.UPDATED, entry
+        )
 
     def send(self, command, *, admin=True, **fields):
         handler, schema = self.hass.data["websocket_api"][
@@ -353,6 +361,58 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
             )
             for item in buttons
         ]
+
+    def homekit_switch(self):
+        registry = er.async_get(self.hass)
+        return registry.async_get_or_create(
+            "switch",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "relay", "switch"),
+            config_entry=self.entry,
+            suggested_object_id="relay",
+        )
+
+    async def export_switch(self):
+        self.homekit_buttons()
+        self.entry.options["variables"] = [
+            {"name": "relay", "type": "BOOL", "writable": True}
+        ]
+        switch = self.homekit_switch()
+        view = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[switch.entity_id],
+            revision=view["revision"],
+        )
+        self.assertEqual(saved["selected"], [switch.entity_id])
+        return switch
+
+    async def test_homekit_does_not_restore_recreated_switch_before_sync(self):
+        switch = await self.export_switch()
+        export = homekit_export.get_homekit_export(self.hass)
+        # Recreate the variable before the registry listener can read the files.
+        async with export.lock:
+            er.async_get(self.hass).async_remove(switch.entity_id)
+            await asyncio.sleep(0)
+            self.assertEqual(self.homekit_switch().id, switch.id)
+        await self.hass.async_block_till_done()
+        self.assertEqual((await self.send("homekit"))["selected"], [])
+
+    async def test_homekit_drops_orphaned_variable_on_startup(self):
+        switch = await self.export_switch()
+        registry = er.async_get(self.hass)
+        self.entry.options["variables"] = []
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertIsNotNone(registry.async_get(switch.entity_id))
+        self.assertEqual(restarted.tracked, {})
+        self.assertEqual(
+            homekit_export._selection(
+                Path(self.directory, "homekit_ads.yaml").read_text()
+            ),
+            set(),
+        )
 
     async def test_homekit_rejects_reused_button_id_before_saving(self):
         first, second = self.homekit_buttons()

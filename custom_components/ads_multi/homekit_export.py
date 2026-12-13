@@ -21,6 +21,7 @@ from homeassistant.util.file import WriteError, write_utf8_file_atomic
 
 from .const import DOMAIN
 from .helpers import domain_state
+from .managed_entities import configured_entities
 
 if TYPE_CHECKING:
     from homeassistant.core import Event, HomeAssistant
@@ -313,6 +314,7 @@ class HomeKitExport:
         self.directory = Path(hass.config.config_dir)
         self.lock = Lock()
         self.tracked: dict[str, str] = {}
+        self._removed_ids: set[str] = set()
         self._reload_pending: str | None = None
 
     async def async_start(self) -> None:
@@ -330,14 +332,21 @@ class HomeKitExport:
                     "Cannot restore HomeKit export tracking from %s", _EXPORT
                 )
 
+    def _configured(self) -> dict[str, er.RegistryEntry]:
+        """Only currently configured entities can remain exported."""
+        registry = er.async_get(self.hass)
+        return {
+            entity.id: entity
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            for _, _, entity in configured_entities(registry, entry)
+            if entity is not None
+        }
+
     def _revision(self, settings: dict[str, Any]) -> str:
         """Bind the file revision to the registry identities shown in the panel."""
-        registry = er.async_get(self.hass)
         bindings = sorted(
             (entity.entity_id, entity.id, entity.unique_id)
-            for entry in self.hass.config_entries.async_entries(DOMAIN)
-            for entity in er.async_entries_for_config_entry(registry, entry.entry_id)
-            if entity.platform == DOMAIN
+            for entity in self._configured().values()
         )
         return hashlib.sha256(
             json.dumps([settings["revision"], bindings]).encode()
@@ -345,9 +354,9 @@ class HomeKitExport:
 
     async def _reconcile(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Resolve persisted IDs after every read, including changes during writes."""
-        registry = er.async_get(self.hass)
         while True:
             self.tracked = settings["bindings"]
+            self._removed_ids.intersection_update(self.tracked.values())
             if settings["selected"] and not self.tracked:
                 # The old format cannot prove which PLC commands were selected.
                 # Preserve the old list on disk, but unlink it until the user confirms.
@@ -356,11 +365,14 @@ class HomeKitExport:
                         _settings, self.directory, {**settings, "enabled": False}
                     )
                 return {**settings, "selected": [], "reselect": True}
+            if not self.tracked:
+                return settings
+            configured = self._configured()
             resolved = {
                 entity.entity_id: entity.id
                 for registry_id in self.tracked.values()
-                if (entity := registry.async_get(registry_id))
-                and entity.platform == DOMAIN
+                if registry_id not in self._removed_ids
+                and (entity := configured.get(registry_id))
             }
             if resolved == self.tracked:
                 return settings
@@ -449,11 +461,17 @@ class HomeKitExport:
             if data["action"] == "remove"
             else data.get("old_entity_id")
         )
-        if old not in self.tracked:
+        if old is None or (registry_id := self.tracked.get(old)) is None:
             return
         async with self.lock:
-            if old not in self.tracked:
+            if self.tracked.get(old) != registry_id:
                 return
+            if data["action"] == "remove":
+                # HA may reuse a deleted entity's registry ID before we can sync.
+                # A rename may also have freed this name for an unrelated entity.
+                entity = er.async_get(self.hass).async_get(registry_id)
+                if entity is None or entity.entity_id == old:
+                    self._removed_ids.add(registry_id)
             try:
                 await self._read_settings()
             except HomeAssistantError:

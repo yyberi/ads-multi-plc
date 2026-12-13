@@ -54,10 +54,10 @@ from .light_profiles import (
     validate_symbol_types,
 )
 from .managed_entities import (
+    configured_entities,
     managed_rows,
     registered_ids,
     remove_retired_lights,
-    variable_platforms,
 )
 from .route_settings import route_settings, update_route_settings
 from .settings import async_export_settings_to_yaml, validate_variables
@@ -562,22 +562,7 @@ async def _save_variable(
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_VARIABLES: rows}
     )
-    if previous:
-        retired = tuple(
-            platform
-            for platform in variable_platforms(previous)
-            if platform not in variable_platforms(variable)
-        )
-        _remove_registered_entities(hass, entry.entry_id, previous["name"], retired)
     connection.send_result(msg["id"], _configuration_payload(hass, entry))
-
-
-def _remove_registered_entities(
-    hass: HomeAssistant, entry_id: str, key: str, platforms: tuple[str, ...]
-) -> None:
-    registry = er.async_get(hass)
-    for entity_id in registered_ids(registry, entry_id, key, platforms):
-        registry.async_remove(entity_id)
 
 
 _REMOVAL = vol.Schema(
@@ -606,7 +591,7 @@ async def _remove_items(
     entry = _entry(hass, msg["entry_id"])
     configuration = _get_configuration(entry)
     _check_revision(configuration, msg)
-    rows = {(row["kind"], row["id"]): row for row in managed_rows(configuration)}
+    rows = {(row["kind"], row["id"]) for row in managed_rows(configuration)}
     targets = {(item["kind"], item["id"]) for item in msg["items"]}
     templates = configuration["templates"]
     available = {*rows, *(("template", item[PROFILE_KEY_NAME]) for item in templates)}
@@ -645,12 +630,6 @@ async def _remove_items(
             configuration["lights"],
             options[CONF_DEVICE_PROFILES],
         )
-    for target in targets & rows.keys():
-        row = rows[target]
-        if row["kind"] == "variable":
-            _remove_registered_entities(
-                hass, entry.entry_id, row["id"], row["platforms"]
-            )
     connection.send_result(msg["id"], _configuration_payload(hass, entry))
 
 
@@ -660,23 +639,17 @@ def _homekit_plcs(hass: HomeAssistant) -> list[dict[str, Any]]:
     plcs = []
     for entry in hass.config_entries.async_entries(DOMAIN):
         entities = []
-        for row in managed_rows(_get_configuration(entry)):
-            members = row.get("members") or [
-                (row["id"], platform) for platform in row["platforms"]
-            ]
-            for key, platform in members:
-                ids = registered_ids(registry, entry.entry_id, key, (platform,))
-                entity = registry.async_get(ids[0]) if ids else None
-                entities.append(
-                    {
-                        "name": (entity.name or entity.original_name)
-                        if entity and (entity.name or entity.original_name)
-                        else row["name"],
-                        "platform": platform,
-                        "id": entity.entity_id if entity else None,
-                        "disabled": not entity or entity.disabled,
-                    }
-                )
+        for name, platform, entity in configured_entities(registry, entry):
+            entities.append(
+                {
+                    "name": (entity.name or entity.original_name or name)
+                    if entity
+                    else name,
+                    "platform": platform,
+                    "id": entity.entity_id if entity else None,
+                    "disabled": not entity or entity.disabled,
+                }
+            )
         plcs.append(
             {"name": entry.data.get(CONF_PLC_NAME, entry.title), "entities": entities}
         )

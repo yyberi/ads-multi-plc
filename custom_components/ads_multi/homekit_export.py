@@ -272,6 +272,7 @@ class HomeKitExport:
         self.directory = Path(hass.config.config_dir)
         self.lock = Lock()
         self.tracked: dict[str, str] = {}
+        self._sync_pending = False
 
     def _track(self, selected: list[str] | set[str]) -> None:
         registry = er.async_get(self.hass)
@@ -308,6 +309,7 @@ class HomeKitExport:
 
     async def _reconcile(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Resolve by stable ID after each write, including changes during disk I/O."""
+        self._sync_pending = True
         registry = er.async_get(self.hass)
         while True:
             previous = set(settings["selected"])
@@ -320,18 +322,29 @@ class HomeKitExport:
             selected = previous.difference(self.tracked) | resolved.keys()
             if selected == previous:
                 self.tracked = resolved
+                self._sync_pending = False
                 return settings
             settings = await self.hass.async_add_executor_job(
                 _settings, self.directory, {**settings, "selected": sorted(selected)}
             )
             self.tracked = resolved
 
+    async def _read_settings(self) -> dict[str, Any]:
+        """Retry pending registry updates once both files are readable."""
+        settings = await self.hass.async_add_executor_job(_settings, self.directory)
+        if not self._sync_pending:
+            return settings
+        result = await self._reconcile(settings)
+        if result["revision"] != settings["revision"] and result["enabled"]:
+            await _reload(self.hass)
+        return result
+
     async def async_settings(
         self, changes: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Read without rebinding tracked IDs, or validate and apply a panel save."""
+        """Read or save panel settings after resolving pending registry changes."""
         async with self.lock:
-            current = await self.hass.async_add_executor_job(_settings, self.directory)
+            current = await self._read_settings()
             revision = self._revision(current)
             if changes is None:
                 return {**current, "revision": revision}
@@ -386,13 +399,9 @@ class HomeKitExport:
         async with self.lock:
             if old not in self.tracked:
                 return
+            self._sync_pending = True
             try:
-                settings = await self.hass.async_add_executor_job(
-                    _settings, self.directory
-                )
-                result = await self._reconcile(settings)
-                if result["revision"] != settings["revision"] and result["enabled"]:
-                    await _reload(self.hass)
+                await self._read_settings()
             except HomeAssistantError:
                 _LOGGER.warning(
                     "Unable to synchronize the ADS HomeKit selection", exc_info=True

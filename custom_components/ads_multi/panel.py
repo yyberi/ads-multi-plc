@@ -685,7 +685,7 @@ def _homekit_plcs(hass: HomeAssistant) -> list[dict[str, Any]]:
 async def _homekit(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Show the global export configuration without changing files."""
+    """Show the global export configuration after any pending registry updates."""
     try:
         settings = await get_homekit_export(hass).async_settings()
     except ExportError as err:

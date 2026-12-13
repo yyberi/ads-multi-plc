@@ -256,7 +256,9 @@ For example, the original `homekit.yaml` might contain this manual list.
 3. Disable export and save to remove the include. Your manual entries remain
    active. The generated list is retained for reuse. Keep both HomeKit files
    with your Home Assistant backups. Renames and removals in the entity
-   registry update the generated list automatically.
+   registry update the generated list automatically. If a YAML error interrupts
+   an update, fix the file and refresh the HomeKit tab. ADS Manager retries
+   the update using the original registry identities.
 
 The editor supports one bridge with a block-style filter and a nonempty
 `include_entities` or `include_domains` list. An empty HomeKit filter can

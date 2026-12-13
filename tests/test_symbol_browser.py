@@ -487,6 +487,56 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
             {"button.moved": first.id},
         )
 
+    async def test_homekit_recovers_after_failed_registry_sync(self):
+        first, second = self.homekit_buttons()
+        source = Path(self.directory, "homekit.yaml")
+        export = Path(self.directory, "homekit_ads.yaml")
+        original = source.read_text()
+        view = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id, second.entity_id],
+            revision=view["revision"],
+        )
+        enabled = source.read_text()
+        source.write_text("[")
+        registry = er.async_get(self.hass)
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            registry.async_remove(second.entity_id)
+            registry.async_update_entity(
+                first.entity_id, new_entity_id=second.entity_id
+            )
+            await self.hass.async_block_till_done()
+        self.assertIn("error", await self.send("homekit"))
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), set(saved["selected"])
+        )
+
+        source.write_text(enabled)
+        recovered = await self.send("homekit")
+        self.assertEqual(recovered["selected"], [second.entity_id])
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), {second.entity_id}
+        )
+        self.assertEqual(
+            homekit_export.get_homekit_export(self.hass).tracked,
+            {second.entity_id: first.id},
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[second.entity_id],
+                revision=saved["revision"],
+            )
+        off = await self.send(
+            "save_homekit", enabled=False, selected=[], revision=recovered["revision"]
+        )
+        self.assertFalse(off["enabled"])
+        self.assertEqual(off["selected"], [])
+        self.assertEqual(source.read_text(), original)
+
     async def test_homekit_reload_status_and_manual_entries(self):
         source = Path(self.directory) / "homekit.yaml"
         source.write_text(

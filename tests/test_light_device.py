@@ -1,5 +1,6 @@
 """Exercise light profiles with real Home Assistant platforms and simulated ADS I/O."""
 
+import asyncio
 import json
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ from homeassistant.helpers import device_registry, entity_registry, frame
 
 from custom_components import ads_multi
 from custom_components.ads_multi.const import CONFIG_ENTRY_MINOR_VERSION, DOMAIN
+from custom_components.ads_multi.light import AdsPlcLight
 from custom_components.ads_multi.light_profiles import validate_light_profile
 
 
@@ -119,6 +121,41 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             coordinator.async_set_updated_data({**coordinator.data, "kelvin": value})
             state = self.hass.states.get("light.hall")
             self.assertEqual(state.attributes.get("color_temp_kelvin"), expected)
+
+    async def test_off_during_rgb_write_is_applied_last(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+        writes = []
+
+        async def write(name, _kind, value):
+            writes.append((name, value))
+            if name == "red":
+                started.set()
+                await resume.wait()
+
+        coordinator = Mock(data={})
+        coordinator.async_write_variable = write
+        profile = validate_light_profile(
+            {
+                "profile_type": "light",
+                "id": "hall",
+                "name": "Hall",
+                "on_off": {"name": "on"},
+                "red": {"name": "red"},
+                "green": {"name": "green"},
+                "blue": {"name": "blue"},
+            }
+        )
+        light = AdsPlcLight(coordinator, profile, Mock(entry_id="plc"), 0)
+        rgb = asyncio.create_task(light.async_turn_on(rgb_color=(255, 0, 100)))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        off = asyncio.create_task(light.async_turn_off())
+        await asyncio.sleep(0)
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(rgb, off), timeout=1)
+        self.assertEqual(
+            writes,
+            [("red", 255), ("green", 0), ("blue", 100), ("on", True), ("on", False)],
+        )
 
     async def test_feedback_gaps_do_not_switch_color_mode(self):
         entry = await self.setup_light(

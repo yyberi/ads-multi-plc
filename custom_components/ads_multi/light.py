@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import Lock
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
@@ -75,6 +76,7 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
     ) -> None:
         """Alusta."""
         super().__init__(coordinator)
+        self._command_lock = Lock()
         self._profile = profile
         self._on_off = profile[LIGHT_KEY_ON_OFF]
         self._brightness = profile.get(LIGHT_KEY_BRIGHTNESS)
@@ -173,7 +175,11 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
         return round(float(self._color_temp[PROFILE_KEY_MAX]))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Kytke valo päälle ja aseta mahdolliset parametrit."""
+        """Keep all writes for this light in the order commands were received."""
+        async with self._command_lock:
+            await self._turn_on(kwargs)
+
+    async def _turn_on(self, kwargs: dict[str, Any]) -> None:
         if self._brightness and ATTR_BRIGHTNESS in kwargs:
             brightness = int(kwargs[ATTR_BRIGHTNESS])
             target = self._scale_from_ha(
@@ -207,7 +213,8 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Kytke valo pois päältä."""
-        await self._write_value(self._on_off, value=False)
+        async with self._command_lock:
+            await self._write_value(self._on_off, value=False)
 
     def _read_value(self, point: dict[str, Any]) -> Any:
         if self.coordinator.data is None:

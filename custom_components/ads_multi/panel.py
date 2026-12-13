@@ -708,9 +708,7 @@ async def _save_homekit(
 ) -> None:
     """Accept only user-configured ADS entities, never arbitrary glob patterns."""
     plcs = _homekit_plcs(hass)
-    allowed = {
-        row["id"] for plc in plcs for row in plc["entities"] if not row["disabled"]
-    }
+    allowed = {row["id"] for plc in plcs for row in plc["entities"] if row["id"]}
     if not set(msg["selected"]) <= allowed:
         connection.send_error(msg["id"], "invalid_selection", "hkChanged")
         return
@@ -719,4 +717,4 @@ async def _save_homekit(
     except ExportError as err:
         connection.send_error(msg["id"], "homekit_error", str(err))
         return
-    connection.send_result(msg["id"], {**settings, "plcs": plcs})
+    connection.send_result(msg["id"], {**settings, "plcs": _homekit_plcs(hass)})

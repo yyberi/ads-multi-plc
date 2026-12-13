@@ -50,8 +50,8 @@ export function homekitView(manager) {
         const selectable = id && !item.disabled && !included;
         const check = element("input", { type: "checkbox" });
         check.checked = included || selected.has(id);
+        if (id && !included && (selectable || selected.has(id))) exportIds.add(id);
         if (selectable) {
-          exportIds.add(id);
           check.addEventListener("change", () => {
             if (check.checked) selected.add(id);
             else selected.delete(id);

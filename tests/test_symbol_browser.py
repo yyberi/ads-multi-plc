@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pyads
 from homeassistant import loader
@@ -18,7 +18,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pyads.symbol import AdsSymbol
 
-from custom_components.ads_multi import async_setup
+from custom_components.ads_multi import async_setup, homekit_export
 from custom_components.ads_multi.config_flow import AdsMultiOptionsFlow
 from custom_components.ads_multi.const import DOMAIN
 from custom_components.ads_multi.coordinator import AdsPlcCoordinator
@@ -318,6 +318,174 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
                 revision="ignored",
                 lights=[{"name": "Light"}],
             )
+
+    def homekit_buttons(self):
+        """Configure two different PLC commands that can trade entity IDs."""
+        Path(self.directory, "homekit.yaml").write_text(
+            "- name: Home Assistant\n  filter:\n    include_entities: [light.manual]\n"
+        )
+        buttons = [
+            {"name": name, "kind": "button", "type": "BOOL", "friendly_name": name}
+            for name in ("resetTime", "resetCycles")
+        ]
+        self.entry.options = {
+            "device_profiles": [
+                {
+                    "id": "hall",
+                    "name": "Hall",
+                    "profile_type": "light",
+                    "on_off": {"name": "MAIN.on", "type": "BOOL"},
+                    "entities": buttons,
+                }
+            ]
+        }
+        registry = er.async_get(self.hass)
+        return [
+            registry.async_get_or_create(
+                "button",
+                DOMAIN,
+                entity_unique_id(
+                    self.entry.entry_id, "light:hall:" + item["name"], "button"
+                ),
+                config_entry=self.entry,
+                suggested_object_id=item["name"].lower(),
+            )
+            for item in buttons
+        ]
+
+    async def test_homekit_rejects_reused_button_id_before_saving(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        registry = er.async_get(self.hass)
+        registry.async_update_entity(first.entity_id, new_entity_id="button.moved")
+        replacement = registry.async_update_entity(
+            second.entity_id, new_entity_id=first.entity_id
+        )
+        registry.async_update_entity("button.moved", new_entity_id=second.entity_id)
+        self.assertNotEqual(first.id, replacement.id)
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[first.entity_id],
+                revision=view["revision"],
+            )
+        self.assertFalse(Path(self.directory, "homekit_ads.yaml").exists())
+        self.assertNotIn("!include", Path(self.directory, "homekit.yaml").read_text())
+
+    async def test_homekit_rename_during_write_follows_original_button_before_reload(
+        self,
+    ):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        registry = er.async_get(self.hass)
+        executor = self.hass.async_add_executor_job
+        reloads = []
+
+        async def change_after_write(func, *args):
+            result = await executor(func, *args)
+            if (
+                func is homekit_export._settings
+                and len(args) == 2
+                and result["selected"] == [first.entity_id]
+            ):
+                registry.async_update_entity(
+                    first.entity_id, new_entity_id="button.moved"
+                )
+                registry.async_update_entity(
+                    second.entity_id, new_entity_id=first.entity_id
+                )
+            return result
+
+        async def reload_homekit(_call):
+            settings = await executor(homekit_export._settings, Path(self.directory))
+            reloads.append(settings["selected"])
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        with patch.object(
+            HomeAssistant, "async_add_executor_job", side_effect=change_after_write
+        ):
+            result = await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[first.entity_id],
+                revision=view["revision"],
+            )
+            await self.hass.async_block_till_done()
+        self.assertEqual(reloads, [["button.moved"]])
+        self.assertEqual(result["selected"], ["button.moved"])
+
+    async def test_homekit_disabled_selection_is_preserved_but_cannot_be_added(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        registry = er.async_get(self.hass)
+        for item in (first, second):
+            registry.async_update_entity(
+                item.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+            )
+        view = await self.send("homekit")
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[second.entity_id],
+                revision=view["revision"],
+            )
+        off = await self.send(
+            "save_homekit",
+            enabled=False,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        self.assertEqual(off["selected"], [first.entity_id])
+        on = await self.send(
+            "save_homekit", enabled=True, selected=[], revision=off["revision"]
+        )
+        self.assertEqual(on["selected"], [first.entity_id])
+
+    async def test_homekit_concurrent_view_keeps_pending_rename_and_removal(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id, second.entity_id],
+            revision=view["revision"],
+        )
+        registry = er.async_get(self.hass)
+        reading, resume = asyncio.Event(), asyncio.Event()
+        executor = self.hass.async_add_executor_job
+
+        async def pause_read(func, *args):
+            result = await executor(func, *args)
+            if func is homekit_export._settings and not reading.is_set():
+                reading.set()
+                await resume.wait()
+            return result
+
+        with patch.object(
+            HomeAssistant, "async_add_executor_job", side_effect=pause_read
+        ):
+            pending = asyncio.create_task(self.send("homekit"))
+            await asyncio.wait_for(reading.wait(), timeout=1)
+            registry.async_update_entity(first.entity_id, new_entity_id="button.moved")
+            registry.async_remove(second.entity_id)
+            await asyncio.sleep(0)
+            resume.set()
+            await pending
+            await self.hass.async_block_till_done()
+        current = await self.send("homekit")
+        self.assertEqual(current["selected"], ["button.moved"])
+        self.assertEqual(
+            homekit_export.get_homekit_export(self.hass).tracked,
+            {"button.moved": first.id},
+        )
 
     async def test_homekit_reload_status_and_manual_entries(self):
         source = Path(self.directory) / "homekit.yaml"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from asyncio import Lock
 from dataclasses import dataclass
@@ -292,18 +293,85 @@ class HomeKitExport:
             _LOGGER.warning("Cannot restore HomeKit export tracking from %s", _EXPORT)
         self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._changed)
 
+    def _revision(self, settings: dict[str, Any]) -> str:
+        """Bind the file revision to the registry identities shown in the panel."""
+        registry = er.async_get(self.hass)
+        bindings = sorted(
+            (entity.entity_id, entity.id, entity.unique_id)
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            for entity in er.async_entries_for_config_entry(registry, entry.entry_id)
+            if entity.platform == DOMAIN
+        )
+        return hashlib.sha256(
+            json.dumps([settings["revision"], bindings]).encode()
+        ).hexdigest()
+
+    async def _reconcile(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """Resolve by stable ID after each write, including changes during disk I/O."""
+        registry = er.async_get(self.hass)
+        while True:
+            previous = set(settings["selected"])
+            resolved = {
+                entity.entity_id: entity.id
+                for key in previous.intersection(self.tracked)
+                if (entity := registry.async_get(self.tracked[key]))
+                and entity.platform == DOMAIN
+            }
+            selected = previous.difference(self.tracked) | resolved.keys()
+            if selected == previous:
+                self.tracked = resolved
+                return settings
+            settings = await self.hass.async_add_executor_job(
+                _settings, self.directory, {**settings, "selected": sorted(selected)}
+            )
+            self.tracked = resolved
+
     async def async_settings(
         self, changes: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Get the current allow-list or apply a revision-checked panel request."""
+        """Read without rebinding tracked IDs, or validate and apply a panel save."""
         async with self.lock:
+            current = await self.hass.async_add_executor_job(_settings, self.directory)
+            revision = self._revision(current)
+            if changes is None:
+                return {**current, "revision": revision}
+            if changes["revision"] != revision:
+                raise ExportError(HK_CHANGED)
+
+            registry = er.async_get(self.hass)
+            previous = set(current["selected"])
+            requested = set(changes["selected"])
+            bindings = {}
+            for key in previous | requested:
+                entity = registry.async_get(key)
+                if not entity or entity.platform != DOMAIN:
+                    # An orphan already missing at startup can be dropped on save.
+                    if key not in requested and key not in self.tracked:
+                        continue
+                    raise ExportError(HK_CHANGED)
+                if self.tracked.get(key, entity.id) != entity.id:
+                    raise ExportError(HK_CHANGED)
+                if entity.disabled:
+                    if key not in previous:
+                        raise ExportError(HK_CHANGED)
+                    requested.add(key)
+                if key in requested:
+                    bindings[key] = entity.id
+
             result = await self.hass.async_add_executor_job(
-                _settings, self.directory, changes
+                _settings,
+                self.directory,
+                {
+                    **current,
+                    "enabled": changes["enabled"],
+                    "selected": sorted(requested),
+                },
             )
-            self._track(result["selected"])
-            if changes is not None:
-                result["message"] = await _reload(self.hass)
-            return result
+            # Never resolve a selected name to a different command after the await.
+            self.tracked = bindings
+            result = await self._reconcile(result)
+            result["message"] = await _reload(self.hass)
+            return {**result, "revision": self._revision(result)}
 
     async def _changed(self, event: Event) -> None:
         """Resolve renamed or removed entities by registry ID, including bulk edits."""
@@ -322,20 +390,8 @@ class HomeKitExport:
                 settings = await self.hass.async_add_executor_job(
                     _settings, self.directory
                 )
-                registry = er.async_get(self.hass)
-                previous = set(settings["selected"])
-                selected = previous.difference(self.tracked)
-                for key in previous.intersection(self.tracked):
-                    if entity := registry.async_get(self.tracked[key]):
-                        selected.add(entity.entity_id)
-                if selected == previous:
-                    return
-                settings["selected"] = sorted(selected)
-                result = await self.hass.async_add_executor_job(
-                    _settings, self.directory, settings
-                )
-                self._track(result["selected"])
-                if result["enabled"]:
+                result = await self._reconcile(settings)
+                if result["revision"] != settings["revision"] and result["enabled"]:
                     await _reload(self.hass)
             except HomeAssistantError:
                 _LOGGER.warning(

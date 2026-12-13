@@ -193,7 +193,7 @@ class LightMappingTests(unittest.TestCase):
                 const panel = document.createElement("ads-multi-symbol-browser");
                 window.requests = [];
                 const config = {
-                    enabled: false, manual: ["light.etuovi"], domains: [], revision: "a", selected: [],
+                    enabled: false, manual: ["light.etuovi"], domains: [], revision: "a", selected: ["light.mh4"],
                     plcs: [
                         {name: "TALO-CX7000", entities: [
                             {name: "Etuovi", id:"light.etuovi", platform:"light"},
@@ -202,6 +202,7 @@ class LightMappingTests(unittest.TestCase):
                         ]},
                         {name: "AUTOTALLI", entities: [
                             {name: "Ovi", id:"binary_sensor.ovi", platform:"binary_sensor"},
+                            {name: "MH4", id:"light.mh4", disabled:true, platform:"light"},
                             {name: "Valo", id:null, disabled:true, platform:"light"},
                         ]}
                     ]
@@ -231,11 +232,14 @@ class LightMappingTests(unittest.TestCase):
         self.assertFalse(page.get_by_label("Piha").is_visible())
         page.get_by_label("binary_sensor.ovi").check()
         search.fill("")
-        self.assertEqual(page.locator(".hk-count").inner_text(), "Valittu 2")
+        self.assertTrue(page.get_by_label("MH4").is_checked())
+        self.assertTrue(page.get_by_label("MH4").is_disabled())
+        self.assertEqual(page.locator(".hk-count").inner_text(), "Valittu 3")
         save = page.get_by_role("button", name="Tallenna ja lataa HomeKit uudelleen")
         save.click()
         self.assertEqual(
-            page.evaluate("requests[0].selected"), ["light.piha", "binary_sensor.ovi"]
+            page.evaluate("requests[0].selected"),
+            ["light.piha", "binary_sensor.ovi", "light.mh4"],
         )
         self.assertTrue(page.get_by_label("Piha").is_checked())
         self.assertFalse(page.get_by_label("Nollaus").is_checked())
@@ -244,6 +248,7 @@ class LightMappingTests(unittest.TestCase):
         toggle.uncheck()
         save.click()
         self.assertFalse(page.evaluate("requests[1].enabled"))
+        self.assertIn("light.mh4", page.evaluate("requests[1].selected"))
         self.assertEqual(page.evaluate("requests[1].revision"), "b")
 
     def test_saved_types_match_the_form(self):

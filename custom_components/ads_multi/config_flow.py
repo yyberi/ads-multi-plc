@@ -51,7 +51,6 @@ from .const import (
     LIGHT_ENTITIES,
     LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
-    LIGHT_RGB_KEYS,
     PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
     PROFILE_KEY_MIN,
@@ -74,7 +73,12 @@ from .helpers import (
     normalize_variables,
     resolve_sender_ams,
 )
-from .light_profiles import LIGHT_POINT_KEYS, LIGHT_RANGES, validate_light_profile
+from .light_profiles import (
+    LIGHT_POINT_KEYS,
+    LIGHT_RANGES,
+    InvalidRGBError,
+    validate_light_profile,
+)
 from .route_settings import route_settings, update_route_settings
 from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
@@ -931,8 +935,11 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             profile[LIGHT_ENTITIES] = extras
         try:
             return {}, validate_light_profile(profile)
+        except InvalidRGBError:
+            errors["red_symbol"] = "invalid_rgb"
         except (ValueError, vol.Invalid):
-            return {LIGHT_ENTITIES: "invalid_light_entities"}, None
+            errors[LIGHT_ENTITIES] = "invalid_light_entities"
+        return errors, None
 
     @staticmethod
     def _add_light_points(
@@ -971,8 +978,3 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                     errors[f"{key}_max"] = "invalid_range"
                 point.update({PROFILE_KEY_MIN: minimum, PROFILE_KEY_MAX: maximum})
             profile[key] = point
-        rgb = [
-            profile[key]["name"].casefold() for key in LIGHT_RGB_KEYS if key in profile
-        ]
-        if rgb and len(set(rgb)) != len(LIGHT_RGB_KEYS):
-            errors["red_symbol"] = "invalid_rgb"

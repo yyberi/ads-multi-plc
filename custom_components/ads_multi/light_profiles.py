@@ -108,17 +108,30 @@ _MAPPING_SCHEMA = {
 }
 
 
+class InvalidRGBError(ValueError):
+    """The RGB controls are incomplete or reuse another command symbol."""
+
+
 def _validate_mapping(mapping: dict[str, Any]) -> dict[str, Any]:
     rgb = set(LIGHT_RGB_KEYS).intersection(mapping)
     if rgb and len(rgb) != len(LIGHT_RGB_KEYS):
         msg = "RGB requires red, green and blue command symbols."
-        raise ValueError(msg)
+        raise InvalidRGBError(msg)
     for key in LIGHT_POINT_KEYS:
         if key in mapping:
             mapping[key] = _validate_point(mapping[key], key)
-    if rgb and len({mapping[key]["name"].casefold() for key in rgb}) != len(rgb):
-        msg = "Use distinct command symbols for red, green and blue."
-        raise ValueError(msg)
+    if rgb:
+        channels = {mapping[key]["name"].casefold() for key in rgb}
+        other_commands = {
+            mapping[key]["name"].casefold()
+            for key in LIGHT_POINT_KEYS
+            if key in mapping and key not in rgb
+        }
+        if len(channels) != len(rgb) or channels & other_commands:
+            msg = (
+                "Use three distinct RGB command symbols unused by other light controls."
+            )
+            raise InvalidRGBError(msg)
     entities = mapping.get(LIGHT_ENTITIES, [])
     controls = {
         signal["name"].casefold()

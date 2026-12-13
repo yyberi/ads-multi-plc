@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components import light as light_comp
@@ -209,7 +210,10 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
         if self.coordinator.data is None:
             return None
         signal = point.get(LIGHT_KEY_FEEDBACK, point)
-        return self.coordinator.data.get(signal[PROFILE_KEY_NAME])
+        value = self.coordinator.data.get(signal[PROFILE_KEY_NAME])
+        if isinstance(value, float) and not isfinite(value):
+            return None
+        return value
 
     async def _write_value(self, point: dict[str, Any], value: Any) -> None:
         var_name = str(point[PROFILE_KEY_NAME])

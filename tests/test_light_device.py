@@ -63,7 +63,7 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.hass.async_stop(force=True)
 
-    async def setup_light(self, **mapping):
+    async def setup_light(self, *, other_profiles=(), **mapping):
         profile = validate_light_profile(
             {
                 "profile_type": "light",
@@ -82,7 +82,7 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             discovery_keys=MappingProxyType({}),
             domain=DOMAIN,
             minor_version=CONFIG_ENTRY_MINOR_VERSION,
-            options={"device_profiles": [profile]},
+            options={"device_profiles": [profile, *other_profiles]},
             source=config_entries.SOURCE_USER,
             subentries_data=(),
             title="PLC",
@@ -92,6 +92,33 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.config_entries.async_add(entry)
         await self.hass.async_block_till_done()
         return entry
+
+    async def test_nonfinite_feedback_does_not_block_light_setup_or_recovery(self):
+        self.samples["kelvin"] = float("nan")
+        other = validate_light_profile(
+            {
+                "profile_type": "light",
+                "id": "other",
+                "name": "Other",
+                "on_off": {"name": "on"},
+            }
+        )
+        entry = await self.setup_light(
+            other_profiles=[other], color_temp={"name": "kelvin", "type": "LREAL"}
+        )
+        self.assertEqual(self.hass.states.get("light.other").state, "on")
+        self.assertIsNone(
+            self.hass.states.get("light.hall").attributes.get("color_temp_kelvin")
+        )
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        for value, expected in (
+            (float("inf"), None),
+            (float("-inf"), None),
+            (3200.2, 3200),
+        ):
+            coordinator.async_set_updated_data({**coordinator.data, "kelvin": value})
+            state = self.hass.states.get("light.hall")
+            self.assertEqual(state.attributes.get("color_temp_kelvin"), expected)
 
     async def test_rgb_with_dimming_kelvin_and_separate_feedback(self):
         entry = await self.setup_light(

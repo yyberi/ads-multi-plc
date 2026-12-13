@@ -1051,6 +1051,44 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         errors, _ = flow._validate_and_build_light_profile(data, "Hall")
         self.assertIn("red_symbol", errors)
 
+    async def test_rgb_commands_cannot_overlap_other_light_controls(self):
+        original = await self.send("configuration")
+        flow = AdsMultiOptionsFlow()
+        flow._device_profiles = []
+        for control, channel in (
+            ("brightness", "red"),
+            ("color_temp", "green"),
+            ("on_off", "blue"),
+        ):
+            mapping = {
+                "on_off": {"name": "on"},
+                "red": {"name": "r"},
+                "green": {"name": "g"},
+                "blue": {"name": "b"},
+                control: {"name": "MAIN.shared"},
+                channel: {"name": "main.SHARED"},
+            }
+            light = {"name": "Hall", "mapping": mapping}
+            for command, args in (
+                ("save_template", {"template": light}),
+                ("save_lights", {"lights": [light]}),
+            ):
+                with (
+                    self.subTest(control=control, command=command),
+                    self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+                ):
+                    await self.send(command, revision=original["revision"], **args)
+            errors, _ = flow._validate_and_build_light_profile(
+                {
+                    "profile_name": "Hall",
+                    **{
+                        f"{key}_symbol": point["name"] for key, point in mapping.items()
+                    },
+                }
+            )
+            self.assertEqual(errors, {"red_symbol": "invalid_rgb"})
+        self.assertEqual(self.entry.options, {})
+
     async def test_invalid_light_mappings_leave_the_configuration_unchanged(self):
         original = await self.send("configuration")
         sensor = {

@@ -6,12 +6,13 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from unittest.mock import Mock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pyads
 import yaml
 from homeassistant import config_entries, loader
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry, entity_registry, frame
 
 from custom_components import ads_multi
@@ -368,6 +369,62 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             update("kelvin", 3000, "rgb")
         update("kelvin", None, "rgb")
         update("kelvin", 4000, "color_temp")
+
+    async def test_rgb_rounding_respects_fractional_limits(self):
+        await self.setup_light(
+            red={"name": "actualRed", "type": "BYTE", "min": 0.2, "max": 100.8},
+            green={"name": "green", "type": "INT", "min": -100.8, "max": -0.2},
+            blue={"name": "blue", "type": "LREAL", "min": 0.25, "max": 0.75},
+        )
+        for channel, red, green, blue in ((0, 1, -100, 0.25), (255, 100, -1, 0.75)):
+            self.plc.write_by_name.reset_mock()
+            await self.hass.services.async_call(
+                "light",
+                "turn_on",
+                {"entity_id": "light.hall", "rgb_color": [channel] * 3},
+                blocking=True,
+            )
+            self.assertEqual(
+                self.plc.write_by_name.call_args_list,
+                [
+                    call("actualRed", red, pyads.PLCTYPE_BYTE),
+                    call("green", green, pyads.PLCTYPE_INT),
+                    call("blue", blue, pyads.PLCTYPE_LREAL),
+                    call("on", True, pyads.PLCTYPE_BOOL),
+                ],
+            )
+
+    def test_rgb_integer_channel_requires_a_representable_value(self):
+        with self.assertRaisesRegex(ValueError, "integer"):
+            validate_light_profile(
+                {
+                    "profile_type": "light",
+                    "name": "Hall",
+                    "on_off": {"name": "on"},
+                    "red": {"name": "red", "type": "BYTE", "min": 0.2, "max": 0.8},
+                    "green": {"name": "green"},
+                    "blue": {"name": "blue"},
+                }
+            )
+
+    async def test_old_invalid_blue_channel_prevents_partial_rgb_writes(self):
+        profile = validate_light_profile(
+            {
+                "profile_type": "light",
+                "name": "Hall",
+                "on_off": {"name": "on"},
+                "brightness": {"name": "dim"},
+                "red": {"name": "red"},
+                "green": {"name": "green"},
+                "blue": {"name": "blue", "type": "BYTE"},
+            }
+        )
+        profile["blue"].update(min=0.2, max=0.8)
+        coordinator = Mock(data={}, async_write_variable=AsyncMock())
+        light = AdsPlcLight(coordinator, profile, Mock(entry_id="plc"), 0)
+        with self.assertRaisesRegex(ServiceValidationError, "integer"):
+            await light.async_turn_on(brightness=50, rgb_color=(10, 20, 30))
+        coordinator.async_write_variable.assert_not_awaited()
 
     async def test_rgb_with_dimming_kelvin_and_separate_feedback(self):
         entry = await self.setup_light(

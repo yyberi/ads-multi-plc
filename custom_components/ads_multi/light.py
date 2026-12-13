@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.components import light as light_comp
 from homeassistant.components.light import ColorMode, LightEntity
 from homeassistant.core import callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .ads_connection import INTEGER_BOUNDS
+from .ads_connection import INTEGER_BOUNDS, integer_limits
 from .const import (
     ATTR_AMS_NET_ID,
     ATTR_PLC_NAME,
@@ -180,6 +181,9 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
             await self._turn_on(kwargs)
 
     async def _turn_on(self, kwargs: dict[str, Any]) -> None:
+        # Validate all channels before sending any part of the command to the PLC.
+        commands = []
+        mode = None
         if self._brightness and ATTR_BRIGHTNESS in kwargs:
             brightness = int(kwargs[ATTR_BRIGHTNESS])
             target = self._scale_from_ha(
@@ -187,13 +191,13 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
                 float(self._brightness[PROFILE_KEY_MIN]),
                 float(self._brightness[PROFILE_KEY_MAX]),
             )
-            await self._write_value(self._brightness, target)
+            commands.append(self._prepare_write(self._brightness, target))
 
         if self._rgb and (rgb := kwargs.get(light_comp.ATTR_RGB_COLOR)) is not None:
             for point, channel in zip(self._rgb, rgb, strict=True):
                 target = self._scale_from_ha(channel, point["min"], point["max"])
-                await self._write_value(point, target)
-            self._attr_color_mode = ColorMode.RGB
+                commands.append(self._prepare_write(point, target))
+            mode = ColorMode.RGB
         elif self._color_temp:
             kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
             if kelvin is None and ATTR_COLOR_TEMP in kwargs:
@@ -206,15 +210,23 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
                     float(self._color_temp[PROFILE_KEY_MIN]),
                     float(self._color_temp[PROFILE_KEY_MAX]),
                 )
-                await self._write_value(self._color_temp, kelvin_value)
-                self._attr_color_mode = ColorMode.COLOR_TEMP
+                commands.append(self._prepare_write(self._color_temp, kelvin_value))
+                mode = ColorMode.COLOR_TEMP
 
-        await self._write_value(self._on_off, value=True)
+        for command in commands:
+            await self.coordinator.async_write_variable(*command)
+        if mode is not None:
+            self._attr_color_mode = mode
+        await self.coordinator.async_write_variable(
+            *self._prepare_write(self._on_off, value=True)
+        )
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Kytke valo pois päältä."""
         async with self._command_lock:
-            await self._write_value(self._on_off, value=False)
+            await self.coordinator.async_write_variable(
+                *self._prepare_write(self._on_off, value=False)
+            )
 
     def _read_value(self, point: dict[str, Any]) -> Any:
         if self.coordinator.data is None:
@@ -225,19 +237,24 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
             return None
         return value
 
-    async def _write_value(self, point: dict[str, Any], value: Any) -> None:
+    @staticmethod
+    def _prepare_write(point: dict[str, Any], value: Any) -> tuple[str, str, Any]:
         var_name = str(point[PROFILE_KEY_NAME])
         var_type = str(point[PROFILE_KEY_TYPE]).upper()
-        cast_value = self._cast_for_type(value, var_type)
-        await self.coordinator.async_write_variable(var_name, var_type, cast_value)
-
-    @staticmethod
-    def _cast_for_type(value: Any, var_type: str) -> Any:
         if var_type in INTEGER_BOUNDS:
-            return round(float(value))
-        if var_type == "BOOL":
-            return bool(value)
-        return float(value)
+            try:
+                low, high = integer_limits(
+                    point[PROFILE_KEY_MIN], point[PROFILE_KEY_MAX]
+                )
+            except ValueError as err:
+                # A profile saved before range validation may have no valid value.
+                raise ServiceValidationError(str(err)) from err
+            value = max(low, min(high, round(value)))
+        elif var_type == "BOOL":
+            value = bool(value)
+        else:
+            value = float(value)
+        return var_name, var_type, value
 
     @staticmethod
     def _scale_to_ha(value: float, min_value: float, max_value: float) -> int:

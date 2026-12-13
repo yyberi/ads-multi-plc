@@ -216,7 +216,7 @@
       "symbol_type_conflict": "Samalle PLC-symbolille on määritetty eri tietotyyppejä. Käytä samaa tyyppiä kaikissa viittauksissa.",
       "invalid_rgb": "Valitse RGB-kanaville kolme eri komentosymbolia, joita valon muut ohjaukset eivät käytä.",
       "invalid_light_entities": "Tarkista lisäentiteettien nimet ja symbolit. Sensori vaatii numeerisen PLC-tyypin ja painike BOOL-tyypin.",
-      "invalid_range": "Minimi- ja maksimiarvon pitää mahtua valitun PLC-tyypin alueelle. Maksimiarvon pitää olla suurempi kuin minimiarvo.",
+      "invalid_range": "Minimi- ja maksimiarvon pitää mahtua valitun PLC-tyypin alueelle. Maksimiarvon pitää olla suurempi kuin minimiarvo. Kokonaislukutyypin alueella on oltava vähintään yksi kokonaisluku.",
       "light_name_required": "Valon nimi on pakollinen.",
       "light_on_off_required": "On/off ADS-symboli on pakollinen.",
       "export_failed": "Asetusten vienti epäonnistui.",

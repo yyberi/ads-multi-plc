@@ -417,6 +417,11 @@ PLC symbols with **Browse**.
 - **RGB** requires separate red, green and blue command symbols. Each channel
   defaults to 0–255 and can use a different numeric type and range.
 
+For integer PLC types, the configured range must contain at least one integer.
+ADS Manager rounds each command to the nearest integer within that range.
+For example, a `BYTE` channel configured for 0.2–100.8 receives values from
+1 through 100.
+
 Each control can read a separate feedback symbol in the same range. Otherwise
 it reads its command symbol. Control feedback uses ADS notifications when
 available. With both RGB and color temperature enabled, Home Assistant starts

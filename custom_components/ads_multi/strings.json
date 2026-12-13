@@ -213,6 +213,7 @@
       "password_without_username": "Salasana vaatii käyttäjänimen.",
       "replace_or_clear_password": "Anna uusi salasana tai valitse tallennetun salasanan poistaminen.",
       "light_exists": "Samanniminen valo on jo olemassa.",
+      "symbol_type_conflict": "Samalle PLC-symbolille on määritetty eri tietotyyppejä. Käytä samaa tyyppiä kaikissa viittauksissa.",
       "invalid_rgb": "Valitse RGB-kanaville kolme eri komentosymbolia, joita valon muut ohjaukset eivät käytä.",
       "invalid_light_entities": "Tarkista lisäentiteettien nimet ja symbolit. Sensori vaatii numeerisen PLC-tyypin ja painike BOOL-tyypin.",
       "invalid_range": "Minimi- ja maksimiarvon pitää mahtua valitun PLC-tyypin alueelle. Maksimiarvon pitää olla suurempi kuin minimiarvo.",

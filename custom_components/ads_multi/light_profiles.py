@@ -112,6 +112,33 @@ class InvalidRGBError(ValueError):
     """The RGB controls are incomplete or reuse another command symbol."""
 
 
+class SymbolTypeConflictError(ValueError):
+    """A PLC symbol has incompatible ADS types within one controller."""
+
+
+def validate_symbol_types(
+    profiles: list[dict[str, Any]], variables: list[dict[str, Any]] | None = None
+) -> None:
+    """Require one ADS type per symbol because the coordinator stores data by name."""
+    signals = list(variables or [])
+    for profile in profiles:
+        for key in LIGHT_POINT_KEYS:
+            if point := profile.get(key):
+                signals.append(point)
+                if feedback := point.get(LIGHT_KEY_FEEDBACK):
+                    signals.append(feedback)
+        signals.extend(profile.get(LIGHT_ENTITIES, []))
+
+    types: dict[str, str] = {}
+    for signal in signals:
+        name = signal["name"]
+        kind = signal["type"].upper()
+        existing = types.setdefault(name.casefold(), kind)
+        if existing != kind:
+            msg = f"Conflicting PLC types for {name}: {existing} and {kind}."
+            raise SymbolTypeConflictError(msg)
+
+
 def _validate_mapping(mapping: dict[str, Any]) -> dict[str, Any]:
     rgb = set(LIGHT_RGB_KEYS).intersection(mapping)
     if rgb and len(rgb) != len(LIGHT_RGB_KEYS):
@@ -148,6 +175,7 @@ def _validate_mapping(mapping: dict[str, Any]) -> dict[str, Any]:
     if len({item["name"].casefold() for item in entities}) != len(entities):
         msg = "Additional entity symbols must be unique within a light."
         raise ValueError(msg)
+    validate_symbol_types([mapping])
     return mapping
 
 
@@ -211,7 +239,9 @@ def resolve_light_mapping(mapping: dict[str, Any], base: str) -> dict[str, Any]:
 
 
 def apply_light_profiles(
-    profiles: list[dict[str, Any]], updates: list[dict[str, Any]]
+    profiles: list[dict[str, Any]],
+    updates: list[dict[str, Any]],
+    variables: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Validate a batch atomically and preserve IDs when editing existing lights."""
     lights = get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
@@ -259,4 +289,5 @@ def apply_light_profiles(
     result.extend(
         profile for profile in accepted if profile[PROFILE_KEY_ID] not in edited
     )
+    validate_symbol_types(result, variables)
     return result, accepted

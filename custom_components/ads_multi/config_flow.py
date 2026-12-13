@@ -77,7 +77,9 @@ from .light_profiles import (
     LIGHT_POINT_KEYS,
     LIGHT_RANGES,
     InvalidRGBError,
+    SymbolTypeConflictError,
     validate_light_profile,
+    validate_symbol_types,
 )
 from .route_settings import route_settings, update_route_settings
 from .variable_metadata import VARIABLE_DEVICE_CLASSES
@@ -425,6 +427,13 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             if user_input["name"] in existing_names:
                 errors["name"] = "variable_exists"
             if not errors:
+                try:
+                    validate_symbol_types(
+                        self._device_profiles, [*self._variables, user_input]
+                    )
+                except SymbolTypeConflictError:
+                    errors["type"] = "symbol_type_conflict"
+            if not errors:
                 self._draft_variable = user_input
                 return await self.async_step_variable_device_class()
 
@@ -657,6 +666,16 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             if current != self._initial_profiles:
                 return self.async_abort(reason="configuration_changed")
             options[changed] = self._device_profiles
+        if changed in (CONF_DEVICE_PROFILES, CONF_VARIABLES):
+            # Recheck if the other collection changed while the form was open.
+            combined = {**self.config_entry.data, **options}
+            profiles = combined.get(CONF_DEVICE_PROFILES) or []
+            variables = combined.get(CONF_VARIABLES) or []
+            if profiles != self._device_profiles or variables != self._variables:
+                try:
+                    validate_symbol_types(profiles, variables)
+                except SymbolTypeConflictError:
+                    return self.async_abort(reason="configuration_changed")
         return self.async_create_entry(title="", data=options)
 
     async def _async_form_symbols(self) -> dict[str, PlcSymbol]:
@@ -934,11 +953,17 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         ):
             profile[LIGHT_ENTITIES] = extras
         try:
-            return {}, validate_light_profile(profile)
+            validated = validate_light_profile(profile)
+            others = [p for p in self._device_profiles if p is not current_profile]
+            validate_symbol_types([*others, validated], self._variables)
+        except SymbolTypeConflictError:
+            errors["base"] = "symbol_type_conflict"
         except InvalidRGBError:
             errors["red_symbol"] = "invalid_rgb"
         except (ValueError, vol.Invalid):
             errors[LIGHT_ENTITIES] = "invalid_light_entities"
+        else:
+            return {}, validated
         return errors, None
 
     @staticmethod

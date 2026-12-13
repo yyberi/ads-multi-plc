@@ -120,6 +120,32 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             state = self.hass.states.get("light.hall")
             self.assertEqual(state.attributes.get("color_temp_kelvin"), expected)
 
+    async def test_feedback_gaps_do_not_switch_color_mode(self):
+        entry = await self.setup_light(
+            red={"name": "actualRed", "type": "REAL"},
+            green={"name": "green"},
+            blue={"name": "blue"},
+            color_temp={"name": "kelvin", "type": "LREAL"},
+        )
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+
+        def update(key, value, mode):
+            coordinator.async_set_updated_data({**coordinator.data, key: value})
+            self.assertEqual(
+                self.hass.states.get("light.hall").attributes["color_mode"], mode
+            )
+
+        for gap in (None, float("nan")):
+            update("actualRed", gap, "color_temp")
+            update("actualRed", 128, "color_temp")
+        update("actualRed", None, "color_temp")
+        update("actualRed", 0, "rgb")
+        for gap in (None, float("nan")):
+            update("kelvin", gap, "rgb")
+            update("kelvin", 3000, "rgb")
+        update("kelvin", None, "rgb")
+        update("kelvin", 4000, "color_temp")
+
     async def test_rgb_with_dimming_kelvin_and_separate_feedback(self):
         entry = await self.setup_light(
             red={"name": "red", "type": "BYTE", "feedback": {"name": "actualRed"}},

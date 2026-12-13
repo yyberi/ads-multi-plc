@@ -109,7 +109,10 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
                 self._attr_color_mode = ColorMode.RGB
             elif kelvin is not None and kelvin != self._last_kelvin:
                 self._attr_color_mode = ColorMode.COLOR_TEMP
-            self._last_rgb, self._last_kelvin = rgb, kelvin
+            if rgb is not None:
+                self._last_rgb = rgb
+            if kelvin is not None:
+                self._last_kelvin = kelvin
         super()._handle_coordinator_update()
 
     @property

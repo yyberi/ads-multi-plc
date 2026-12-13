@@ -55,7 +55,11 @@ from .helpers import (
     is_ams_net_id,
     normalize_variables,
 )
-from .light_profiles import validate_light_profile, validate_light_templates
+from .light_profiles import (
+    validate_light_profile,
+    validate_light_templates,
+    validate_symbol_types,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -297,6 +301,7 @@ def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
     ):
         msg = "Light profile names must be unique"
         raise ValueError(msg)
+    validate_symbol_types(profiles, payload[CONF_VARIABLES])
     payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(profiles)
     payload[CONF_LIGHT_TEMPLATES] = validate_light_templates(
         payload[CONF_LIGHT_TEMPLATES]

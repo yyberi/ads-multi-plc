@@ -409,7 +409,14 @@ Each control can read a separate feedback symbol in the same range. Otherwise
 it reads its command symbol. Control feedback uses ADS notifications when
 available. With both RGB and color temperature enabled, Home Assistant starts
 in color temperature mode and follows the last color command or changed
-feedback. The PLC must handle the physical mode change.
+feedback. A temporary loss of feedback preserves the last valid value for
+comparison, so an unchanged reading keeps the current mode when it returns.
+The PLC must handle the physical mode change.
+
+Use the same ADS type wherever you reference a symbol on a given PLC. For
+example, a sensor that reads an `INT` brightness feedback symbol must also
+use `INT`. This check covers light profiles, additional entities and
+standalone variables.
 
 ### Counters and reset buttons
 

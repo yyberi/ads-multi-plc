@@ -1091,6 +1091,7 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["light_templates"], result["templates"])
 
         flow = AdsMultiOptionsFlow()
+        flow._variables = []
         flow._device_profiles = result["lights"]
         defaults = flow._light_form_defaults(hall)
         data = flow._light_form_schema({}, defaults)(defaults)
@@ -1101,9 +1102,138 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         errors, _ = flow._validate_and_build_light_profile(data, "Hall")
         self.assertIn("red_symbol", errors)
 
+    async def test_light_sensor_must_match_feedback_type(self):
+        original = await self.send("configuration")
+        sensor = {
+            "kind": "sensor",
+            "friendly_name": "Actual",
+            "name": "MAIN.actual",
+            "type": "WORD",
+        }
+        mapping = {
+            "on_off": {"name": "on"},
+            "brightness": {
+                "name": "dim",
+                "type": "BYTE",
+                "feedback": {"name": "MAIN.actual", "type": "INT"},
+            },
+            "entities": [sensor],
+        }
+        light = {"name": "Hall", "mapping": mapping}
+        for command, args in (
+            ("save_template", {"template": light}),
+            ("save_lights", {"lights": [light]}),
+        ):
+            with (
+                self.subTest(command=command),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+            ):
+                await self.send(command, revision=original["revision"], **args)
+        self.assertEqual(self.entry.options, {})
+
+        sensor["type"] = "INT"
+        result = await self.send(
+            "save_lights", revision=original["revision"], lights=[light]
+        )
+        self.assertEqual(result["lights"][0]["entities"][0]["type"], "INT")
+        payload = _entry_to_export_payload(self.entry)
+        payload["device_profiles"][0]["entities"][0]["type"] = "WORD"
+        with self.assertRaisesRegex(ValueError, "MAIN.actual"):
+            _validate_import_payload(payload)
+
+    async def test_sensor_type_conflict_across_lights_is_rejected(self):
+        original = await self.send("configuration")
+        hall = {
+            "name": "Hall",
+            "mapping": {"on_off": {"name": "on"}, "brightness": {"name": "MAIN.dim"}},
+        }
+        porch = {
+            "name": "Porch",
+            "mapping": {
+                "on_off": {"name": "other"},
+                "entities": [
+                    {
+                        "kind": "sensor",
+                        "friendly_name": "Dim",
+                        "name": "main.DIM",
+                        "type": "WORD",
+                    }
+                ],
+            },
+        }
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"):
+            await self.send(
+                "save_lights", revision=original["revision"], lights=[hall, porch]
+            )
+        self.assertEqual(self.entry.options, {})
+
+    async def test_variable_type_conflict_with_light_is_rejected_in_both_editors(self):
+        original = await self.send("configuration")
+        light = {
+            "name": "Hall",
+            "mapping": {"on_off": {"name": "on"}, "brightness": {"name": "MAIN.dim"}},
+        }
+        saved = await self.send(
+            "save_lights", revision=original["revision"], lights=[light]
+        )
+        variable = {"name": "MAIN.dim", "type": "WORD"}
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_variable"):
+            await self.send(
+                "save_variable", revision=saved["revision"], variable=variable
+            )
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_conflict"
+        flow.context = {}
+        await flow.async_step_init()
+        form = await flow.async_step_add_variable(variable)
+        self.assertEqual(form["errors"], {"type": "symbol_type_conflict"})
+
+        self.entry.options = {"variables": [variable]}
+        view = await self.send("configuration")
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"):
+            await self.send("save_lights", revision=view["revision"], lights=[light])
+        await flow.async_step_init()
+        errors, _ = flow._validate_and_build_light_profile(
+            {
+                "profile_name": "Hall",
+                "on_off_symbol": "on",
+                "brightness_symbol": "MAIN.dim",
+            }
+        )
+        self.assertEqual(errors, {"base": "symbol_type_conflict"})
+
+    async def test_native_save_rechecks_types_after_concurrent_light_addition(self):
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_concurrent_types"
+        flow.context = {}
+        await flow.async_step_init()
+        flow._variables.append({"name": "dim", "type": "WORD"})
+        original = await self.send("configuration")
+        await self.send(
+            "save_lights",
+            revision=original["revision"],
+            lights=[
+                {
+                    "name": "Hall",
+                    "mapping": {
+                        "on_off": {"name": "on"},
+                        "brightness": {"name": "dim"},
+                    },
+                }
+            ],
+        )
+        result = await flow._save_and_finish("variables")
+        self.assertEqual(result["reason"], "configuration_changed")
+        self.assertNotIn("variables", self.entry.options)
+
     async def test_rgb_commands_cannot_overlap_other_light_controls(self):
         original = await self.send("configuration")
         flow = AdsMultiOptionsFlow()
+        flow._variables = []
         flow._device_profiles = []
         for control, channel in (
             ("brightness", "red"),

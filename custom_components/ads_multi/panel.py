@@ -51,6 +51,7 @@ from .light_profiles import (
     resolve_light_mapping,
     validate_light_template,
     validate_light_templates,
+    validate_symbol_types,
 )
 from .managed_entities import (
     managed_rows,
@@ -440,7 +441,9 @@ async def _save_lights(
         current = ensure_profile_ids(
             effective_option(entry, CONF_DEVICE_PROFILES, []) or []
         )
-        profiles, saved = apply_light_profiles(current, updates)
+        profiles, saved = apply_light_profiles(
+            current, updates, configuration["variables"]
+        )
     except KeyError:
         connection.send_error(
             msg["id"], "invalid_mapping", "Select a saved light template."
@@ -542,6 +545,12 @@ async def _save_variable(
         raise HomeAssistantError(error)
     try:
         [variable] = validate_variables([{**(previous or {}), **draft}])
+        rows = (
+            [variable if item is previous else item for item in variables]
+            if previous
+            else [*variables, variable]
+        )
+        validate_symbol_types(configuration["lights"], rows)
     except (ValueError, TypeError, OverflowError, vol.Invalid) as err:
         connection.send_error(msg["id"], "invalid_variable", str(err))
         return
@@ -550,11 +559,6 @@ async def _save_variable(
             msg["id"], "invalid_variable", "PLC variable names must be unique"
         )
         return
-    rows = (
-        [variable if item is previous else item for item in variables]
-        if previous
-        else [*variables, variable]
-    )
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_VARIABLES: rows}
     )

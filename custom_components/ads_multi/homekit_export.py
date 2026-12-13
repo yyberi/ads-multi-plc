@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 import yaml
-from homeassistant.core import valid_entity_id
+from homeassistant.core import callback, valid_entity_id
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entityfilter import BASE_FILTER_SCHEMA
@@ -315,6 +315,7 @@ class HomeKitExport:
         self.lock = Lock()
         self.tracked: dict[str, str] = {}
         self._removed_ids: set[str] = set()
+        self._sync_scheduled = False
         self._reload_pending: str | None = None
 
     async def async_start(self) -> None:
@@ -355,9 +356,12 @@ class HomeKitExport:
     async def _reconcile(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Resolve persisted IDs after every read, including changes during writes."""
         while True:
-            self.tracked = settings["bindings"]
-            self._removed_ids.intersection_update(self.tracked.values())
-            if settings["selected"] and not self.tracked:
+            bindings = settings["bindings"]
+            self._removed_ids.intersection_update(bindings.values())
+            if not bindings:
+                self.tracked = {}
+                if not settings["selected"]:
+                    return settings
                 # The old format cannot prove which PLC commands were selected.
                 # Preserve the old list on disk, but unlink it until the user confirms.
                 if settings["enabled"]:
@@ -365,16 +369,16 @@ class HomeKitExport:
                         _settings, self.directory, {**settings, "enabled": False}
                     )
                 return {**settings, "selected": [], "reselect": True}
-            if not self.tracked:
-                return settings
             configured = self._configured()
             resolved = {
                 entity.entity_id: entity.id
-                for registry_id in self.tracked.values()
+                for registry_id in bindings.values()
                 if registry_id not in self._removed_ids
                 and (entity := configured.get(registry_id))
             }
-            if resolved == self.tracked:
+            # The event listener can mutate tracked names while the executor writes.
+            self.tracked = resolved.copy()
+            if resolved == bindings:
                 return settings
             settings = await self.hass.async_add_executor_job(
                 _settings,
@@ -438,6 +442,8 @@ class HomeKitExport:
                 if key in requested:
                     bindings[key] = entity.id
 
+            # Track newly selected names before yielding to the file writer.
+            self.tracked.update(bindings)
             result = await self.hass.async_add_executor_job(
                 _settings,
                 self.directory,
@@ -453,25 +459,28 @@ class HomeKitExport:
             result["message"] = await self._try_reload()
             return {**result, "revision": self._revision(result)}
 
-    async def _changed(self, event: Event) -> None:
-        """Resolve renamed or removed entities by registry ID, including bulk edits."""
+    @callback
+    def _changed(self, event: Event) -> None:
+        """Follow names in event order, even while the file lock is held."""
         data = event.data
-        old = (
-            data["entity_id"]
-            if data["action"] == "remove"
-            else data.get("old_entity_id")
-        )
-        if old is None or (registry_id := self.tracked.get(old)) is None:
+        removed = data["action"] == "remove"
+        old = data["entity_id"] if removed else data.get("old_entity_id")
+        if old is None or (registry_id := self.tracked.pop(old, None)) is None:
             return
+        if removed:
+            # HA can restore this same ID when the entity is created again.
+            self._removed_ids.add(registry_id)
+        else:
+            self.tracked[data["entity_id"]] = registry_id
+
+        if not self._sync_scheduled:
+            self._sync_scheduled = True
+            self.hass.async_create_task(self._sync_registry())
+
+    async def _sync_registry(self) -> None:
+        """Coalesce registry events received while waiting for the file lock."""
         async with self.lock:
-            if self.tracked.get(old) != registry_id:
-                return
-            if data["action"] == "remove":
-                # HA may reuse a deleted entity's registry ID before we can sync.
-                # A rename may also have freed this name for an unrelated entity.
-                entity = er.async_get(self.hass).async_get(registry_id)
-                if entity is None or entity.entity_id == old:
-                    self._removed_ids.add(registry_id)
+            self._sync_scheduled = False
             try:
                 await self._read_settings()
             except HomeAssistantError:

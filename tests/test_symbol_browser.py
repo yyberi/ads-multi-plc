@@ -399,6 +399,76 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         self.assertEqual((await self.send("homekit"))["selected"], [])
 
+    async def test_homekit_rename_remove_and_recreate_while_locked(self):
+        switch = await self.export_switch()
+        export = homekit_export.get_homekit_export(self.hass)
+        registry = er.async_get(self.hass)
+        async with export.lock:
+            registry.async_update_entity(switch.entity_id, new_entity_id="switch.moved")
+            registry.async_remove("switch.moved")
+            restored = self.homekit_switch()
+            self.assertEqual(restored.id, switch.id)
+            await asyncio.sleep(0)
+        await self.hass.async_block_till_done()
+        self.assertEqual(
+            homekit_export._selection(
+                Path(self.directory, "homekit_ads.yaml").read_text()
+            ),
+            set(),
+        )
+        self.assertEqual(export.tracked, {})
+        view = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[restored.entity_id],
+            revision=view["revision"],
+        )
+        self.assertEqual(saved["selected"], [restored.entity_id])
+
+    async def test_homekit_removal_during_first_save_precedes_reload(self):
+        self.homekit_buttons()
+        self.entry.options["variables"] = [
+            {"name": "relay", "type": "BOOL", "writable": True}
+        ]
+        switch = self.homekit_switch()
+        view = await self.send("homekit")
+        registry = er.async_get(self.hass)
+        executor = self.hass.async_add_executor_job
+        reloads = []
+
+        async def change_after_write(func, *args):
+            result = await executor(func, *args)
+            if (
+                func is homekit_export._settings
+                and len(args) == 2
+                and result["selected"] == [switch.entity_id]
+            ):
+                registry.async_update_entity(
+                    switch.entity_id, new_entity_id="switch.moved"
+                )
+                registry.async_remove("switch.moved")
+                self.assertEqual(self.homekit_switch().id, switch.id)
+            return result
+
+        async def reload_homekit(_call):
+            settings = await executor(homekit_export._settings, Path(self.directory))
+            reloads.append(settings["selected"])
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        with patch.object(
+            HomeAssistant, "async_add_executor_job", side_effect=change_after_write
+        ):
+            saved = await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[switch.entity_id],
+                revision=view["revision"],
+            )
+            await self.hass.async_block_till_done()
+        self.assertEqual(saved["selected"], [])
+        self.assertEqual(reloads, [[]])
+
     async def test_homekit_drops_orphaned_variable_on_startup(self):
         switch = await self.export_switch()
         registry = er.async_get(self.hass)

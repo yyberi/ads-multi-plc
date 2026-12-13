@@ -185,6 +185,57 @@ class LightMappingTests(unittest.TestCase):
         self.assertEqual(set(changed), {"on_off", "entities"})
         self.assertEqual(changed["entities"], saved["entities"][1:])
 
+    def test_template_example_protects_unsaved_mapping(self):
+        page = self.page
+        page.set_default_timeout(3000)
+        page.evaluate(
+            """() => {
+                const panel = document.createElement("ads-multi-symbol-browser");
+                window.panel = panel;
+                panel.hass = {language: "fi", callWS: async ({type}) => ({
+                    get: {name: "ADS"},
+                    plcs: [{id: "test", name: "Test", entity_count: 0}],
+                    configuration: {templates: [], entities: []},
+                    symbols: {symbols: [{name:"MAIN.bOn", type:"BOOL", supported_type:"BOOL"}]}
+                })[type.split("/").pop()]};
+                document.body.replaceChildren(panel);
+            }"""
+        )
+        page.get_by_role("button", name="Mallit", exact=True).click()
+        page.get_by_role("button", name="Uusi malli").click()
+        example = page.get_by_role("button", name="Käytä esimerkkikytkentää")
+        self.assertTrue(example.is_enabled())
+        for label, name, symbol in (
+            ("Lisää sensori", "Käyttöaika", "seconds"),
+            ("Lisää painike", "Nollaus", "reset"),
+        ):
+            page.get_by_role("button", name=label).click()
+            self.assertTrue(example.is_disabled())
+            row = page.locator(".light-extra").last
+            row.locator("input").first.fill(name)
+            row.locator(".signal input").fill(symbol)
+        before = page.evaluate("window.panel.editor.mapping")
+        example.dispatch_event("click")
+        self.assertEqual(page.evaluate("window.panel.editor.mapping"), before)
+        remove = page.locator(".light-extra").get_by_role("button", name="Poista")
+        remove.first.click()
+        self.assertTrue(example.is_disabled())
+        remove.first.click()
+        self.assertTrue(example.is_enabled())
+        command = page.locator(".mapping-role .signal").first
+        command.locator("input").fill("bCmd")
+        self.assertTrue(example.is_disabled())
+        command.locator("input").fill("")
+        self.assertTrue(example.is_enabled())
+        command.locator("button").click()
+        dialog = page.locator("dialog")
+        dialog.locator("input[type=search]").fill("bOn")
+        dialog.get_by_title("MAIN.bOn", exact=True).click()
+        self.assertTrue(example.is_disabled())
+        command.locator("input").fill("")
+        example.click()
+        self.assertEqual(command.locator("input").input_value(), "bCmdOn")
+
     def test_homekit_cross_plc_export_and_disable(self):
         page = self.page
         page.set_default_timeout(3000)

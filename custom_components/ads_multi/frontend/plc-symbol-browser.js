@@ -530,7 +530,7 @@ class AdsMultiManager extends HTMLElement {
           input.value = relative
             ? scope ? node.path.slice(scope.length).replace(/^\./, "") : node.label
             : node.path;
-          input.dispatchEvent(new Event("input"));
+          input.dispatchEvent(new Event("input", { bubbles: true }));
         }
         this.dialog.close();
         onPick?.(node);
@@ -837,14 +837,23 @@ class AdsMultiManager extends HTMLElement {
 
   renderTemplate(form) {
     const editor = this.editor;
+    const fields = this.mappingFields(editor.mapping, { relative: true });
+    const hasMapping = () => {
+      const { entities, on_off, brightness, color_temp } = editor.mapping;
+      return Boolean(entities.length || on_off.name || on_off.feedback.name ||
+        brightness || color_temp || RGB.some((role) => editor.mapping[role]));
+    };
+    const example = button(this.t("example"), () => {
+      if (hasMapping()) return;
+      editor.mapping = structuredClone(EXAMPLE_MAPPING);
+      this.render();
+    }, { disabled: hasMapping() });
+    const updateExample = () => { example.disabled = hasMapping(); };
+    fields.addEventListener("input", updateExample);
+    fields.addEventListener("change", updateExample);
     form.append(field(this.t("templateName"), text(editor.name, (name) => { editor.name = name; }, { required: true })),
       this.structureField(this.t("samplePath"), (base) => { editor.base = base; }),
-      element("p", { class: "hint" }, this.t("relativeHelp")),
-      button(this.t("example"), () => {
-        editor.mapping = structuredClone(EXAMPLE_MAPPING);
-        this.render();
-      }, { disabled: editor.mapping.entities?.length || ROLES.some((role) => editor.mapping[role]?.name || editor.mapping[role]?.feedback?.name) }),
-      this.mappingFields(editor.mapping, { relative: true }));
+      element("p", { class: "hint" }, this.t("relativeHelp")), example, fields);
   }
 
   addBatchPath(path) {
@@ -977,6 +986,7 @@ class AdsMultiManager extends HTMLElement {
           button(this.t("remove"), () => {
             entities.splice(entities.indexOf(item), 1);
             row.remove();
+            list.dispatchEvent(new Event("change", { bubbles: true }));
           }, { class: "small" }, "close")),
         field(this.t("entityName"), name),
         this.signalField(item, "path", sensor ? NUMERIC_TYPES : ["BOOL"], relative));
@@ -998,6 +1008,7 @@ class AdsMultiManager extends HTMLElement {
       const item = { kind, type: kind === "sensor" ? "DINT" : "BOOL" };
       entities.push(item);
       renderRow(item).focus();
+      list.dispatchEvent(new Event("change", { bubbles: true }));
     };
     entities.forEach(renderRow);
     return element("section", { class: "light-extras" }, element("h3", {}, this.t("extras")), list,

@@ -68,16 +68,26 @@ def _remove_members(
             registry.async_remove(entity_id)
 
 
+def _configured_lights(entry: ConfigEntry) -> list[dict[str, Any]]:
+    profiles = ensure_profile_ids(
+        effective_option(entry, CONF_DEVICE_PROFILES, []) or []
+    )
+    return get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
+
+
 @callback
-def async_track_variables(hass: HomeAssistant) -> None:
-    """Retire removed variable platforms even when a PLC is not loaded."""
+def async_track_entities(hass: HomeAssistant) -> None:
+    """Retire removed variables, lights and extras even when a PLC is not loaded."""
 
     def members(entry: ConfigEntry) -> set[tuple[str, str]]:
-        return {
+        result = {
             (variable["name"], platform)
             for variable in effective_option(entry, CONF_VARIABLES, []) or []
             for platform in variable_platforms(variable)
         }
+        for profile in _configured_lights(entry):
+            result.update(light_members(profile))
+        return result
 
     known = {
         entry.entry_id: members(entry)
@@ -96,24 +106,6 @@ def async_track_variables(hass: HomeAssistant) -> None:
         _remove_members(hass, entry.entry_id, previous - current)
 
     async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, changed)
-
-
-def remove_retired_lights(
-    hass: HomeAssistant,
-    entry_id: str,
-    previous: list[dict[str, Any]],
-    current: list[dict[str, Any]],
-) -> None:
-    """Remove only entities whose light or mapping was removed."""
-
-    def members(profiles: list[dict[str, Any]]) -> set[tuple[str, str]]:
-        return {
-            member
-            for profile in get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
-            for member in light_members(profile)
-        }
-
-    _remove_members(hass, entry_id, members(previous) - members(current))
 
 
 def detach_legacy_light_devices(hass: HomeAssistant, entry_id: str) -> None:
@@ -182,11 +174,8 @@ def configured_entities(
     registry: EntityRegistry, entry: ConfigEntry
 ) -> Iterator[tuple[str, str, RegistryEntry | None]]:
     """Yield the same configured PLC entities for the panel and HomeKit export."""
-    profiles = ensure_profile_ids(
-        effective_option(entry, CONF_DEVICE_PROFILES, []) or []
-    )
     configuration = {
-        "lights": get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT),
+        "lights": _configured_lights(entry),
         "variables": effective_option(entry, CONF_VARIABLES, []) or [],
     }
     for row in managed_rows(configuration):

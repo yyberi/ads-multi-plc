@@ -170,6 +170,79 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(yaml.safe_load(path.read_text()), [])
 
+    async def setup_exported_light(self):
+        entry = await self.setup_light(
+            entities=[
+                {
+                    "kind": "sensor",
+                    "friendly_name": "Runtime",
+                    "name": "seconds",
+                    "type": "DWORD",
+                },
+                {
+                    "kind": "button",
+                    "friendly_name": "Reset",
+                    "name": "resetTime",
+                    "type": "BOOL",
+                },
+            ]
+        )
+        path = await self.enable_homekit(
+            ["light.hall", "sensor.hall_runtime", "button.hall_reset"]
+        )
+        await self.hass.config_entries.async_unload(entry.entry_id)
+        return entry, path
+
+    async def test_options_remove_light_while_plc_is_unloaded(self):
+        entry, path = await self.setup_exported_light()
+        original = dict(entry.options)
+        options = self.hass.config_entries.options
+        menu = await options.async_init(entry.entry_id)
+        form = await options.async_configure(
+            menu["flow_id"], {"next_step_id": "remove_light"}
+        )
+        await options.async_configure(form["flow_id"], {"light_name": "Hall"})
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.options["device_profiles"], [])
+        registry = entity_registry.async_get(self.hass)
+        for key in ("light.hall", "sensor.hall_runtime", "button.hall_reset"):
+            self.assertIsNone(registry.async_get(key))
+        self.assertEqual(yaml.safe_load(path.read_text()), [])
+        self.hass.config_entries.async_update_entry(entry, options=original)
+        await self.hass.config_entries.async_setup(entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assertIsNotNone(registry.async_get("button.hall_reset"))
+        self.assertEqual(
+            (await get_homekit_export(self.hass).async_settings())["selected"], []
+        )
+
+    async def test_yaml_import_removes_only_retired_light_button_while_unloaded(self):
+        entry, path = await self.setup_exported_light()
+        registry = entity_registry.async_get(self.hass)
+        retained = {
+            key: registry.async_get(key).id
+            for key in ("light.hall", "sensor.hall_runtime")
+        }
+        profile = entry.options["device_profiles"][0]
+        updated = {**profile, "entities": profile["entities"][:1]}
+        source = path.parent / "restore.yaml"
+        source.write_text(
+            yaml.safe_dump(
+                {
+                    "version": 1,
+                    "entries": [{**entry.data, "device_profiles": [updated]}],
+                }
+            )
+        )
+        self.assertEqual(
+            await async_import_settings_from_yaml(self.hass, str(source)), (1, 0)
+        )
+        await self.hass.async_block_till_done()
+        self.assertIsNone(registry.async_get("button.hall_reset"))
+        self.assertEqual(yaml.safe_load(path.read_text()), sorted(retained))
+        for key, registry_id in retained.items():
+            self.assertEqual(registry.async_get(key).id, registry_id)
+
     async def test_yaml_import_removes_only_retired_variable_platforms(self):
         level = {"name": "dim", "type": "INT", "writable": True}
         switch = {

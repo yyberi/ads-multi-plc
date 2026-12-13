@@ -57,7 +57,6 @@ from .managed_entities import (
     configured_entities,
     managed_rows,
     registered_ids,
-    remove_retired_lights,
 )
 from .route_settings import route_settings, update_route_settings
 from .settings import async_export_settings_to_yaml, validate_variables
@@ -455,7 +454,6 @@ async def _save_lights(
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_DEVICE_PROFILES: profiles}
     )
-    remove_retired_lights(hass, entry.entry_id, current, profiles)
     connection.send_result(
         msg["id"], {**_configuration_payload(hass, entry), "saved": len(saved)}
     )
@@ -623,13 +621,6 @@ async def _remove_items(
             if ("template", item[PROFILE_KEY_NAME]) not in targets
         ]
     hass.config_entries.async_update_entry(entry, options=options)
-    if any(kind == "light" for kind, _ in targets):
-        remove_retired_lights(
-            hass,
-            entry.entry_id,
-            configuration["lights"],
-            options[CONF_DEVICE_PROFILES],
-        )
     connection.send_result(msg["id"], _configuration_payload(hass, entry))
 
 

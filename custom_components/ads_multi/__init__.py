@@ -45,9 +45,8 @@ from .helpers import (
 )
 from .homekit_export import get_homekit_export
 from .managed_entities import (
-    async_track_variables,
+    async_track_entities,
     detach_legacy_light_devices,
-    remove_retired_lights,
 )
 from .panel import async_register_symbol_panel
 from .settings import async_export_settings_to_yaml, async_register_settings_services
@@ -66,7 +65,7 @@ async def async_setup(
     config: dict[str, Any],  # noqa: ARG001 - HA setup callback signature.
 ) -> bool:
     """Alusta integraation domain-tason palvelut."""
-    async_track_variables(hass)
+    async_track_entities(hass)
     await get_homekit_export(hass).async_start()
     await async_register_settings_services(hass)
     if "frontend" in hass.config.components:
@@ -198,9 +197,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data = hass.data[DOMAIN].pop(entry.entry_id)
         coordinator: AdsPlcCoordinator = entry_data["coordinator"]
         await hass.async_add_executor_job(coordinator.close_connection)
-        previous = entry_data["device_profiles"]
-        current = ensure_profile_ids(effective_option(entry, CONF_DEVICE_PROFILES, []))
-        if previous != current:
-            remove_retired_lights(hass, entry.entry_id, previous, current)
 
     return unload_ok

@@ -264,7 +264,11 @@ For example, the original `homekit.yaml` might contain this manual list.
 The generated file stores permanent entity registry IDs in a checksummed YAML
 comment alongside the list. At startup ADS Manager follows those IDs through
 renames and drops deleted entities, even if a different PLC command now uses
-the old name. For an older generated list without registry IDs, ADS Manager
+the old name. Removing a light, sensor or command button from the PLC settings
+also removes its ADS export selection, even when the PLC is offline. Select
+the entity again if you add it back.
+
+For an older generated list without registry IDs, ADS Manager
 removes the include and leaves the list on disk for reference. Select the
 entities again in the HomeKit tab before enabling export.
 

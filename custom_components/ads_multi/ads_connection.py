@@ -6,6 +6,7 @@ import logging
 import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
+from math import ceil, floor
 from typing import Any
 
 import pyads
@@ -50,12 +51,23 @@ ADS_TYPES = {
 }
 
 
+def integer_limits(minimum: float, maximum: float) -> tuple[int, int]:
+    """Return the inclusive integer endpoints inside a configured PLC range."""
+    low, high = ceil(minimum), floor(maximum)
+    if low > high:
+        msg = "The configured range must contain at least one integer."
+        raise ValueError(msg)
+    return low, high
+
+
 def validate_numeric_range(var_type: str, minimum: float, maximum: float) -> None:
     """Validate configured limits against the PLC data type."""
     low, high = NUMERIC_BOUNDS[var_type]
     if not low <= minimum < maximum <= high:
         msg = f"{var_type}: range must be within {low} to {high}, with min < max"
         raise ValueError(msg)
+    if var_type in INTEGER_BOUNDS:
+        integer_limits(minimum, maximum)
 
 
 def validate_ads_write(var_type: str, value: Any) -> Any:

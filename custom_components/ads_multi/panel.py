@@ -35,12 +35,14 @@ from .const import (
     CONF_VARIABLES,
     DEFAULT_PORT,
     DOMAIN,
+    LIGHT_ENTITIES,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
     PROFILE_TYPE_LIGHT,
 )
 from .entity_profiles import ensure_profile_ids, get_profiles_by_type
 from .helpers import effective_option, normalize_variables
+from .homekit_export import ExportError, get_homekit_export
 from .light_profiles import (
     LIGHT_MAPPING,
     LIGHT_POINT_KEYS,
@@ -49,8 +51,13 @@ from .light_profiles import (
     resolve_light_mapping,
     validate_light_template,
     validate_light_templates,
+    validate_symbol_types,
 )
-from .managed_entities import managed_rows, registered_ids, variable_platforms
+from .managed_entities import (
+    configured_entities,
+    managed_rows,
+    registered_ids,
+)
 from .route_settings import route_settings, update_route_settings
 from .settings import async_export_settings_to_yaml, validate_variables
 from .symbols import MAX_PREVIEW_SYMBOLS
@@ -61,6 +68,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .coordinator import AdsPlcCoordinator
+    from .symbols import SymbolCatalog
 
 _PANEL_PATH = "ads-multi-symbol-browser"
 _STATIC_PATH = "/ads_multi/frontend"
@@ -99,6 +107,8 @@ async def async_register_symbol_panel(hass: HomeAssistant) -> None:
     )
     for command in (
         _list_plcs,
+        _homekit,
+        _save_homekit,
         _add_plc,
         _remove_plc,
         _configuration,
@@ -131,6 +141,12 @@ def _coordinator(hass: HomeAssistant, entry_id: str) -> AdsPlcCoordinator:
     return runtime["coordinator"]
 
 
+def _cached_catalog(hass: HomeAssistant, entry: ConfigEntry) -> SymbolCatalog | None:
+    """Validate discovered symbols while allowing manual setup offline."""
+    runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    return runtime["coordinator"].cached_symbol_catalog if runtime else None
+
+
 def _get_configuration(entry: ConfigEntry) -> dict[str, Any]:
     profiles = ensure_profile_ids(
         effective_option(entry, CONF_DEVICE_PROFILES, []) or []
@@ -154,9 +170,14 @@ def _configuration_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str,
     registry = er.async_get(hass)
     entities = managed_rows(configuration)
     for row in entities:
-        row["entity_ids"] = registered_ids(
-            registry, entry.entry_id, row["id"], row["platforms"]
-        )
+        members = row.pop("members", None)
+        if members is None:
+            members = [(row["id"], platform) for platform in row["platforms"]]
+        row["entity_ids"] = [
+            entity_id
+            for key, platform in members
+            for entity_id in registered_ids(registry, entry.entry_id, key, (platform,))
+        ]
         row["available"] = any(
             (state := hass.states.get(entity_id)) is not None
             and state.state not in {"unavailable", "unknown"}
@@ -410,7 +431,10 @@ async def _save_lights(
             if LIGHT_MAPPING in draft:
                 supplied = draft[LIGHT_MAPPING]
                 supplied = vol.Schema(
-                    {key: vol.Any(dict, None) for key in LIGHT_POINT_KEYS}
+                    {
+                        **{key: vol.Any(dict, None) for key in LIGHT_POINT_KEYS},
+                        LIGHT_ENTITIES: vol.Any(list, None),
+                    }
                 )(supplied)
                 fields = {**fields, **supplied}
                 fields = {
@@ -423,7 +447,10 @@ async def _save_lights(
         current = ensure_profile_ids(
             effective_option(entry, CONF_DEVICE_PROFILES, []) or []
         )
-        profiles, saved = apply_light_profiles(current, updates)
+        profiles, saved = apply_light_profiles(
+            current, updates, configuration["variables"]
+        )
+        validate_symbol_types(saved, catalog=_cached_catalog(hass, entry))
     except KeyError:
         connection.send_error(
             msg["id"], "invalid_mapping", "Select a saved light template."
@@ -446,6 +473,7 @@ async def _save_lights(
         **_ENTRY,
         vol.Required("revision"): str,
         vol.Optional("original_name"): str,
+        vol.Optional("base"): str,
         vol.Required("template"): dict,
     }
 )
@@ -462,6 +490,9 @@ async def _save_template(
         if (original := msg.get("original_name")) is not None:
             del templates[original]
         template = validate_light_template(msg["template"])
+        if base := msg.get("base", "").strip():
+            sample = resolve_light_mapping(template[LIGHT_MAPPING], base)
+            validate_symbol_types([sample], catalog=_cached_catalog(hass, entry))
         if template[PROFILE_KEY_NAME] in templates:
             connection.send_error(
                 msg["id"],
@@ -524,6 +555,13 @@ async def _save_variable(
         raise HomeAssistantError(error)
     try:
         [variable] = validate_variables([{**(previous or {}), **draft}])
+        validate_symbol_types([], [variable], catalog=_cached_catalog(hass, entry))
+        rows = (
+            [variable if item is previous else item for item in variables]
+            if previous
+            else [*variables, variable]
+        )
+        validate_symbol_types(configuration["lights"], rows)
     except (ValueError, TypeError, OverflowError, vol.Invalid) as err:
         connection.send_error(msg["id"], "invalid_variable", str(err))
         return
@@ -532,30 +570,10 @@ async def _save_variable(
             msg["id"], "invalid_variable", "PLC variable names must be unique"
         )
         return
-    rows = (
-        [variable if item is previous else item for item in variables]
-        if previous
-        else [*variables, variable]
-    )
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_VARIABLES: rows}
     )
-    if previous:
-        retired = tuple(
-            platform
-            for platform in variable_platforms(previous)
-            if platform not in variable_platforms(variable)
-        )
-        _remove_registered_entities(hass, entry.entry_id, previous["name"], retired)
     connection.send_result(msg["id"], _configuration_payload(hass, entry))
-
-
-def _remove_registered_entities(
-    hass: HomeAssistant, entry_id: str, key: str, platforms: tuple[str, ...]
-) -> None:
-    registry = er.async_get(hass)
-    for entity_id in registered_ids(registry, entry_id, key, platforms):
-        registry.async_remove(entity_id)
 
 
 _REMOVAL = vol.Schema(
@@ -584,7 +602,7 @@ async def _remove_items(
     entry = _entry(hass, msg["entry_id"])
     configuration = _get_configuration(entry)
     _check_revision(configuration, msg)
-    rows = {(row["kind"], row["id"]): row for row in managed_rows(configuration)}
+    rows = {(row["kind"], row["id"]) for row in managed_rows(configuration)}
     targets = {(item["kind"], item["id"]) for item in msg["items"]}
     templates = configuration["templates"]
     available = {*rows, *(("template", item[PROFILE_KEY_NAME]) for item in templates)}
@@ -616,7 +634,68 @@ async def _remove_items(
             if ("template", item[PROFILE_KEY_NAME]) not in targets
         ]
     hass.config_entries.async_update_entry(entry, options=options)
-    for target in targets & rows.keys():
-        row = rows[target]
-        _remove_registered_entities(hass, entry.entry_id, row["id"], row["platforms"])
     connection.send_result(msg["id"], _configuration_payload(hass, entry))
+
+
+def _homekit_plcs(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """List configured entities with their actual registry IDs across all PLCs."""
+    registry = er.async_get(hass)
+    plcs = []
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        entities = []
+        for name, platform, entity in configured_entities(registry, entry):
+            entities.append(
+                {
+                    "name": (entity.name or entity.original_name or name)
+                    if entity
+                    else name,
+                    "platform": platform,
+                    "id": entity.entity_id if entity else None,
+                    "disabled": not entity or entity.disabled,
+                }
+            )
+        plcs.append(
+            {"name": entry.data.get(CONF_PLC_NAME, entry.title), "entities": entities}
+        )
+    return sorted(plcs, key=lambda plc: plc["name"].casefold())
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{_PREFIX}/homekit"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _homekit(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Show the global export configuration after any pending registry updates."""
+    try:
+        settings = await get_homekit_export(hass).async_settings()
+    except ExportError as err:
+        settings = {"error": str(err)}
+    connection.send_result(msg["id"], {**settings, "plcs": _homekit_plcs(hass)})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{_PREFIX}/save_homekit",
+        vol.Required("enabled"): bool,
+        vol.Required("selected"): [str],
+        vol.Required("revision"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _save_homekit(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Accept only user-configured ADS entities, never arbitrary glob patterns."""
+    plcs = _homekit_plcs(hass)
+    allowed = {row["id"] for plc in plcs for row in plc["entities"] if row["id"]}
+    if not set(msg["selected"]) <= allowed:
+        connection.send_error(msg["id"], "invalid_selection", "hkChanged")
+        return
+    try:
+        settings = await get_homekit_export(hass).async_settings(msg)
+    except ExportError as err:
+        connection.send_error(msg["id"], "homekit_error", str(err))
+        return
+    connection.send_result(msg["id"], {**settings, "plcs": _homekit_plcs(hass)})

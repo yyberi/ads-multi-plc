@@ -11,7 +11,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
   - `binary_sensor`
   - `switch`
   - `number`
-- Profile-based `light` entities (on/off, optional brightness, optional color temperature)
+- Light profiles with optional brightness, color temperature, RGB, sensors and command buttons
 - Optional automatic ADS route setup during onboarding
 - Hybrid read model:
   - Polling for regular reads
@@ -88,6 +88,50 @@ A light can use separate command and feedback symbols. An empty feedback field
 uses the command symbol for both. Templates and saved lights are included in
 YAML backups.
 
+## Optional HomeKit export
+
+The **HomeKit** tab in ADS Manager works with an existing
+[HomeKit Bridge](https://www.home-assistant.io/integrations/homekit/) configured
+in YAML. The export is off by default. Keep the following reference in
+`configuration.yaml`.
+
+```yaml
+homekit: !include homekit.yaml
+```
+
+For example, the original `homekit.yaml` might contain this manual list.
+
+```yaml
+- name: Home Assistant
+  filter:
+    include_entities:
+      - cover.garage_door_controller_garage_door
+      - sensor.sauna_lampotila
+      - select.iv_kone_1_mode
+```
+
+1. Open **HomeKit**, enable ADS export and select entities across any PLCs.
+   Entities already shared manually are marked `homekit.yaml` and stay under
+   manual control. To manage one of those entities from ADS Manager, remove
+   its manual entry first and refresh the tab. Keep at least one manual
+   inclusion in place.
+2. Choose **Save and reload HomeKit**. The first edit saves the original as
+   `homekit.yaml.ads_multi.bak`. ADS Manager adds
+   `include_entity_globs: !include homekit_ads.yaml` inside the bridge filter.
+   It writes exact registry IDs to `homekit_ads.yaml` and calls `homekit.reload`
+   when available. HomeKit Bridge determines which entities can appear in
+   Apple Home. Only select a command button if you intend to expose its PLC action.
+3. Disable export and save to remove the include. Your manual entries remain
+   active. The generated list is retained for reuse. Keep both HomeKit files
+   with your Home Assistant backups. Renames and removals in the entity
+   registry update the generated list automatically.
+
+The editor supports one bridge with a block-style filter and a nonempty
+`include_entities` or `include_domains` list. An empty HomeKit filter can
+expose all supported entities. Existing custom glob and exclusion filters,
+multiple bridges and hand-edited export files are left untouched. If HomeKit
+reload is unavailable, check the reference above and restart Home Assistant.
+
 ## Settings Backup / Restore (YAML)
 
 Integration keeps a YAML snapshot of all ADS Multi config entries in:
@@ -156,6 +200,29 @@ entries:
           type: INT
           min: 0
           max: 100
+        red: {name: MAIN.nRed, type: BYTE}
+        green: {name: MAIN.nGreen, type: BYTE}
+        blue: {name: MAIN.nBlue, type: BYTE}
+        entities:
+          - kind: sensor
+            friendly_name: Käyttöaika
+            name: MAIN.nSeconds
+            type: DWORD
+            unit: s
+            state_class: total_increasing
+          - kind: button
+            friendly_name: Nollaa käyttöaika
+            name: MAIN.bResetTime
+            type: BOOL
+          - kind: sensor
+            friendly_name: Kytkentäkerrat
+            name: MAIN.nCycles
+            type: DINT
+            state_class: total_increasing
+          - kind: button
+            friendly_name: Nollaa kytkentäkerrat
+            name: MAIN.bResetCycles
+            type: BOOL
     enable_route_config: true
     route_name: HA-PLC1
     route_username: plcadmin
@@ -193,16 +260,42 @@ Variable fields:
 
 ## Light Profiles
 
-Light entities are configured from profiles in Options:
+In **Entities → Add entity → Light**, enter a name and a `BOOL` on/off command.
+The integration overview lists only PLC devices. Lights, sensors and buttons
+remain available as individual entities. ADS Manager groups them by light
+profile. Enable any combination of the following controls and select their
+PLC symbols with **Browse**.
 
-- Required:
-  - profile name
-  - on/off symbol (`BOOL`)
-- Optional:
-  - brightness symbol + range
-  - color temperature symbol + range
+- **Brightness** defaults to a PLC range of 0–100.
+- **Color temperature** uses kelvins and defaults to 2700–6500 K.
+- **RGB** requires separate red, green and blue command symbols. Each channel
+  defaults to 0–255 and can use a different numeric type and range.
 
-Light profile points are automatically treated as async-read points, so external PLC-side changes are pushed to Home Assistant immediately (when notifications are available).
+Each control can read a separate feedback symbol in the same range. Otherwise
+it reads its command symbol. Control feedback uses ADS notifications when
+available. With both RGB and color temperature enabled, Home Assistant starts
+in color temperature mode and follows the last color command or changed
+feedback. The PLC must handle the physical mode change.
+
+### Counters and reset buttons
+
+Under **Additional entities**, use **Add sensor** for each numeric PLC value.
+For runtime in seconds, set the unit to `s` to get a duration sensor. Leave the
+unit blank for a cycle count. Choose **Increasing counter with resets** for
+a cumulative counter that may reset on lamp replacement. Use **Lifetime total**
+for a counter that never resets. Leave statistics off for the duration of a
+single on period. Sensors use the normal polling interval unless you enable
+ADS notifications or another mapping already subscribes to that symbol.
+
+Use **Add button** for each reset request. Map each button to its own `BOOL`
+command. A press writes `TRUE` once. The PLC must reset the corresponding
+counter and clear the request bit to `FALSE` before the next press. The sensor
+shows the PLC reading on its next update. Adding or editing a button sends
+no command.
+
+Templates support all these mappings. A light and its attached entities are
+managed together on one row. Renaming a light or a sensor keeps its identity.
+Changing an attached entity's PLC path creates a new entity.
 
 ## Read Modes
 
@@ -216,7 +309,7 @@ Light profile points are automatically treated as async-read points, so external
 ### ADS notifications (asynchronous)
 
 - Used when `async_read` is enabled for a variable
-- Also used automatically for light profile points
+- Also used automatically for light control feedback
 - Notifications update the state as they arrive. Polling keeps its own schedule.
 - The integration checks the PLC connection at each polling interval, including
   connections configured entirely for notifications. A lost connection makes
@@ -232,6 +325,8 @@ Light profile points are automatically treated as async-read points, so external
 | `BYTE/WORD/DWORD/INT/DINT/REAL/LREAL` | Yes | `number` |
 | `STRING` | No | `sensor` |
 | Light profile | N/A | `light` |
+| Light sensor (numeric) | No | `sensor` |
+| Light command (`BOOL`) | TRUE on press | `button` |
 
 Numeric writes must fit both the configured limits and the PLC data type. For
 example, a `BYTE` accepts whole numbers from 0 to 255. Invalid values are

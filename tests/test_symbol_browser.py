@@ -6,18 +6,26 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pyads
 from homeassistant import loader
 from homeassistant.components.frontend import DATA_PANELS
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntryChange,
+    ConfigEntryState,
+)
+from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import frame
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pyads.symbol import AdsSymbol
 
-from custom_components.ads_multi import async_setup
+from custom_components.ads_multi import async_setup, homekit_export
 from custom_components.ads_multi.config_flow import AdsMultiOptionsFlow
 from custom_components.ads_multi.const import DOMAIN
 from custom_components.ads_multi.coordinator import AdsPlcCoordinator
@@ -215,7 +223,7 @@ class SymbolDiscoveryTests(unittest.TestCase):
             {
                 "profile_name": "Light",
                 "on_off_symbol": "GVL.Manual",
-                "brightness_symbol": "GVL.Level",
+                "brightness_symbol": "gvl.level",
                 "on_off_feedback_symbol": "GVL.State",
             }
         )
@@ -231,6 +239,7 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = self.enterContext(TemporaryDirectory())
         self.hass = HomeAssistant(self.directory)
+        await dr.async_load(self.hass)
         await er.async_load(self.hass)
         self.hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
         self.hass.config.components.add("frontend")
@@ -241,6 +250,7 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
             options={},
             state=ConfigEntryState.LOADED,
             pref_disable_new_entities=False,
+            disabled_by=None,
             data={
                 "plc_name": "PLC",
                 "ams_net_id": "192.0.2.1.1.1",
@@ -260,24 +270,23 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.hass.async_stop(force=True)
 
-    @staticmethod
-    def update_entry(entry, *, options, data=None):
+    def update_entry(self, entry, *, options, data=None):
         entry.options = options
         if data is not None:
             entry.data = data
+        async_dispatcher_send(
+            self.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.UPDATED, entry
+        )
 
     def send(self, command, *, admin=True, **fields):
         handler, schema = self.hass.data["websocket_api"][
             f"{DOMAIN}/symbol_browser/{command}"
         ]
-        message = schema(
-            {
-                "id": 1,
-                "type": f"{DOMAIN}/symbol_browser/{command}",
-                "entry_id": self.entry.entry_id,
-                **fields,
-            }
-        )
+        message = {"id": 1, "type": f"{DOMAIN}/symbol_browser/{command}", **fields}
+        if command not in {"homekit", "save_homekit"}:
+            message["entry_id"] = self.entry.entry_id
+        if schema is not False:
+            message = schema(message)
         response = self.hass.loop.create_future()
         connection = SimpleNamespace(
             user=SimpleNamespace(is_admin=admin),
@@ -319,6 +328,766 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
                 revision="ignored",
                 lights=[{"name": "Light"}],
             )
+
+    def homekit_buttons(self):
+        """Configure two different PLC commands that can trade entity IDs."""
+        Path(self.directory, "homekit.yaml").write_text(
+            "- name: Home Assistant\n  filter:\n    include_entities: [light.manual]\n"
+        )
+        buttons = [
+            {"name": name, "kind": "button", "type": "BOOL", "friendly_name": name}
+            for name in ("resetTime", "resetCycles")
+        ]
+        self.entry.options = {
+            "device_profiles": [
+                {
+                    "id": "hall",
+                    "name": "Hall",
+                    "profile_type": "light",
+                    "on_off": {"name": "MAIN.on", "type": "BOOL"},
+                    "entities": buttons,
+                }
+            ]
+        }
+        registry = er.async_get(self.hass)
+        return [
+            registry.async_get_or_create(
+                "button",
+                DOMAIN,
+                entity_unique_id(
+                    self.entry.entry_id, "light:hall:" + item["name"], "button"
+                ),
+                config_entry=self.entry,
+                suggested_object_id=item["name"].lower(),
+            )
+            for item in buttons
+        ]
+
+    def homekit_switch(self):
+        registry = er.async_get(self.hass)
+        return registry.async_get_or_create(
+            "switch",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "relay", "switch"),
+            config_entry=self.entry,
+            suggested_object_id="relay",
+        )
+
+    async def export_switch(self):
+        self.homekit_buttons()
+        self.entry.options["variables"] = [
+            {"name": "relay", "type": "BOOL", "writable": True}
+        ]
+        switch = self.homekit_switch()
+        view = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[switch.entity_id],
+            revision=view["revision"],
+        )
+        self.assertEqual(saved["selected"], [switch.entity_id])
+        return switch
+
+    async def test_homekit_does_not_restore_recreated_switch_before_sync(self):
+        switch = await self.export_switch()
+        export = homekit_export.get_homekit_export(self.hass)
+        # Recreate the variable before the registry listener can read the files.
+        async with export.lock:
+            er.async_get(self.hass).async_remove(switch.entity_id)
+            await asyncio.sleep(0)
+            self.assertEqual(self.homekit_switch().id, switch.id)
+        await self.hass.async_block_till_done()
+        self.assertEqual((await self.send("homekit"))["selected"], [])
+
+    async def test_homekit_rename_remove_and_recreate_while_locked(self):
+        switch = await self.export_switch()
+        export = homekit_export.get_homekit_export(self.hass)
+        registry = er.async_get(self.hass)
+        async with export.lock:
+            registry.async_update_entity(switch.entity_id, new_entity_id="switch.moved")
+            registry.async_remove("switch.moved")
+            restored = self.homekit_switch()
+            self.assertEqual(restored.id, switch.id)
+            await asyncio.sleep(0)
+        await self.hass.async_block_till_done()
+        self.assertEqual(
+            homekit_export._selection(
+                Path(self.directory, "homekit_ads.yaml").read_text()
+            ),
+            set(),
+        )
+        self.assertEqual(export.tracked, {})
+        view = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[restored.entity_id],
+            revision=view["revision"],
+        )
+        self.assertEqual(saved["selected"], [restored.entity_id])
+
+    async def test_homekit_removal_during_first_save_precedes_reload(self):
+        self.homekit_buttons()
+        self.entry.options["variables"] = [
+            {"name": "relay", "type": "BOOL", "writable": True}
+        ]
+        switch = self.homekit_switch()
+        view = await self.send("homekit")
+        registry = er.async_get(self.hass)
+        executor = self.hass.async_add_executor_job
+        reloads = []
+
+        async def change_after_write(func, *args):
+            result = await executor(func, *args)
+            if (
+                func is homekit_export._settings
+                and len(args) == 2
+                and result["selected"] == [switch.entity_id]
+            ):
+                registry.async_update_entity(
+                    switch.entity_id, new_entity_id="switch.moved"
+                )
+                registry.async_remove("switch.moved")
+                self.assertEqual(self.homekit_switch().id, switch.id)
+            return result
+
+        async def reload_homekit(_call):
+            settings = await executor(homekit_export._settings, Path(self.directory))
+            reloads.append(settings["selected"])
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        with patch.object(
+            HomeAssistant, "async_add_executor_job", side_effect=change_after_write
+        ):
+            saved = await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[switch.entity_id],
+                revision=view["revision"],
+            )
+            await self.hass.async_block_till_done()
+        self.assertEqual(saved["selected"], [])
+        self.assertEqual(reloads, [[]])
+
+    async def test_homekit_drops_orphaned_variable_on_startup(self):
+        switch = await self.export_switch()
+        registry = er.async_get(self.hass)
+        self.entry.options["variables"] = []
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertIsNotNone(registry.async_get(switch.entity_id))
+        self.assertEqual(restarted.tracked, {})
+        self.assertEqual(
+            homekit_export._selection(
+                Path(self.directory, "homekit_ads.yaml").read_text()
+            ),
+            set(),
+        )
+
+    async def test_homekit_rejects_reused_button_id_before_saving(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        registry = er.async_get(self.hass)
+        registry.async_update_entity(first.entity_id, new_entity_id="button.moved")
+        replacement = registry.async_update_entity(
+            second.entity_id, new_entity_id=first.entity_id
+        )
+        registry.async_update_entity("button.moved", new_entity_id=second.entity_id)
+        self.assertNotEqual(first.id, replacement.id)
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[first.entity_id],
+                revision=view["revision"],
+            )
+        self.assertFalse(Path(self.directory, "homekit_ads.yaml").exists())
+        self.assertNotIn("!include", Path(self.directory, "homekit.yaml").read_text())
+
+    async def test_homekit_rename_during_write_follows_original_button_before_reload(
+        self,
+    ):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        registry = er.async_get(self.hass)
+        executor = self.hass.async_add_executor_job
+        reloads = []
+
+        async def change_after_write(func, *args):
+            result = await executor(func, *args)
+            if (
+                func is homekit_export._settings
+                and len(args) == 2
+                and result["selected"] == [first.entity_id]
+            ):
+                registry.async_update_entity(
+                    first.entity_id, new_entity_id="button.moved"
+                )
+                registry.async_update_entity(
+                    second.entity_id, new_entity_id=first.entity_id
+                )
+            return result
+
+        async def reload_homekit(_call):
+            settings = await executor(homekit_export._settings, Path(self.directory))
+            reloads.append(settings["selected"])
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        with patch.object(
+            HomeAssistant, "async_add_executor_job", side_effect=change_after_write
+        ):
+            result = await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[first.entity_id],
+                revision=view["revision"],
+            )
+            await self.hass.async_block_till_done()
+        self.assertEqual(reloads, [["button.moved"]])
+        self.assertEqual(result["selected"], ["button.moved"])
+
+    async def test_homekit_disabled_selection_is_preserved_but_cannot_be_added(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        registry = er.async_get(self.hass)
+        for item in (first, second):
+            registry.async_update_entity(
+                item.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+            )
+        view = await self.send("homekit")
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[second.entity_id],
+                revision=view["revision"],
+            )
+        off = await self.send(
+            "save_homekit",
+            enabled=False,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        self.assertEqual(off["selected"], [first.entity_id])
+        on = await self.send(
+            "save_homekit", enabled=True, selected=[], revision=off["revision"]
+        )
+        self.assertEqual(on["selected"], [first.entity_id])
+
+    async def test_homekit_concurrent_view_keeps_pending_rename_and_removal(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id, second.entity_id],
+            revision=view["revision"],
+        )
+        registry = er.async_get(self.hass)
+        reading, resume = asyncio.Event(), asyncio.Event()
+        executor = self.hass.async_add_executor_job
+
+        async def pause_read(func, *args):
+            result = await executor(func, *args)
+            if func is homekit_export._settings and not reading.is_set():
+                reading.set()
+                await resume.wait()
+            return result
+
+        with patch.object(
+            HomeAssistant, "async_add_executor_job", side_effect=pause_read
+        ):
+            pending = asyncio.create_task(self.send("homekit"))
+            await asyncio.wait_for(reading.wait(), timeout=1)
+            registry.async_update_entity(first.entity_id, new_entity_id="button.moved")
+            registry.async_remove(second.entity_id)
+            await asyncio.sleep(0)
+            resume.set()
+            await pending
+            await self.hass.async_block_till_done()
+        current = await self.send("homekit")
+        self.assertEqual(current["selected"], ["button.moved"])
+        self.assertEqual(
+            homekit_export.get_homekit_export(self.hass).tracked,
+            {"button.moved": first.id},
+        )
+
+    async def test_homekit_recovers_after_failed_registry_sync(self):
+        first, second = self.homekit_buttons()
+        source = Path(self.directory, "homekit.yaml")
+        export = Path(self.directory, "homekit_ads.yaml")
+        original = source.read_text()
+        view = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id, second.entity_id],
+            revision=view["revision"],
+        )
+        enabled = source.read_text()
+        source.write_text("[")
+        registry = er.async_get(self.hass)
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            registry.async_remove(second.entity_id)
+            registry.async_update_entity(
+                first.entity_id, new_entity_id=second.entity_id
+            )
+            await self.hass.async_block_till_done()
+        self.assertIn("error", await self.send("homekit"))
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), set(saved["selected"])
+        )
+
+        source.write_text(enabled)
+        recovered = await self.send("homekit")
+        self.assertEqual(recovered["selected"], [second.entity_id])
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), {second.entity_id}
+        )
+        self.assertEqual(
+            homekit_export.get_homekit_export(self.hass).tracked,
+            {second.entity_id: first.id},
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit",
+                enabled=True,
+                selected=[second.entity_id],
+                revision=saved["revision"],
+            )
+        off = await self.send(
+            "save_homekit", enabled=False, selected=[], revision=recovered["revision"]
+        )
+        self.assertFalse(off["enabled"])
+        self.assertEqual(off["selected"], [])
+        self.assertEqual(source.read_text(), original)
+
+    async def test_homekit_restart_after_failed_button_swap(self):
+        first, second = self.homekit_buttons()
+        source = Path(self.directory, "homekit.yaml")
+        export = Path(self.directory, "homekit_ads.yaml")
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        enabled = source.read_text()
+        source.write_text("[")
+        registry = er.async_get(self.hass)
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            registry.async_update_entity(first.entity_id, new_entity_id="button.moved")
+            registry.async_update_entity(
+                second.entity_id, new_entity_id=first.entity_id
+            )
+            registry.async_update_entity("button.moved", new_entity_id=second.entity_id)
+            await self.hass.async_block_till_done()
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), {first.entity_id}
+        )
+
+        source.write_text(enabled)
+        reloads = []
+
+        async def reload_homekit(_call):
+            reloads.append(homekit_export._selection(export.read_text()))
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertEqual(restarted.tracked, {second.entity_id: first.id})
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), {second.entity_id}
+        )
+        self.assertEqual(
+            (await restarted.async_settings())["selected"], [second.entity_id]
+        )
+        again = homekit_export.HomeKitExport(self.hass)
+        await again.async_start()
+        self.assertEqual(again.tracked, restarted.tracked)
+        self.hass.bus.async_fire(EVENT_HOMEASSISTANT_START)
+        await self.hass.async_block_till_done()
+        self.assertEqual(reloads, [{second.entity_id}])
+
+    async def test_homekit_pending_removal_survives_restart_and_allows_reselection(
+        self,
+    ):
+        switch = await self.export_switch()
+        source = Path(self.directory, "homekit.yaml")
+        target = Path(self.directory, "homekit_ads.yaml")
+        enabled = source.read_text()
+        original = target.read_bytes()
+        source.write_text("[")
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            er.async_get(self.hass).async_remove(switch.entity_id)
+            await self.hass.async_block_till_done()
+            restored = self.homekit_switch()
+            self.assertEqual(restored.id, switch.id)
+            restarted = homekit_export.HomeKitExport(self.hass)
+            await restarted.async_start()
+        self.assertEqual(target.read_bytes(), original)
+
+        source.write_text(enabled)
+        view = await restarted.async_settings()
+        self.assertEqual(view["selected"], [])
+        self.assertNotIn(switch.id, target.read_text())
+        await restarted.async_settings(
+            {
+                "enabled": True,
+                "selected": [restored.entity_id],
+                "revision": view["revision"],
+            }
+        )
+        again = homekit_export.HomeKitExport(self.hass)
+        await again.async_start()
+        self.assertEqual(
+            (await again.async_settings())["selected"], [restored.entity_id]
+        )
+
+    async def test_homekit_failed_export_write_keeps_removal_until_next_start(self):
+        switch = await self.export_switch()
+        target = Path(self.directory, "homekit_ads.yaml")
+        original = target.read_bytes()
+        with (
+            patch.object(
+                homekit_export, "_write", side_effect=homekit_export.WriteError("busy")
+            ),
+            self.assertLogs(homekit_export.__name__, level="WARNING"),
+        ):
+            er.async_get(self.hass).async_remove(switch.entity_id)
+            await self.hass.async_block_till_done()
+        self.assertEqual(self.homekit_switch().id, switch.id)
+        self.assertEqual(target.read_bytes(), original)
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertNotIn(switch.id, target.read_text())
+        self.assertEqual((await restarted.async_settings())["selected"], [])
+
+    async def test_homekit_restart_retries_when_yaml_is_still_invalid(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        source = Path(self.directory, "homekit.yaml")
+        enabled = source.read_text()
+        source.write_text("[")
+        registry = er.async_get(self.hass)
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            registry.async_remove(first.entity_id)
+            registry.async_update_entity(
+                second.entity_id, new_entity_id=first.entity_id
+            )
+            await self.hass.async_block_till_done()
+            restarted = homekit_export.HomeKitExport(self.hass)
+            await restarted.async_start()
+        source.write_text(enabled)
+        self.assertEqual((await restarted.async_settings())["selected"], [])
+        self.assertEqual(restarted.tracked, {})
+
+    async def test_homekit_automatic_reload_failure_is_visible_and_retryable(self):
+        first, _ = self.homekit_buttons()
+        calls = []
+
+        async def reload_homekit(_call):
+            calls.append(None)
+            if len(calls) == 2:
+                raise RuntimeError("simulated integration failure")
+            if len(calls) == 3:
+                raise HomeAssistantError("simulated failure")
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        with self.assertLogs(homekit_export.__name__, level="ERROR"):
+            er.async_get(self.hass).async_update_entity(
+                first.entity_id, new_entity_id="button.renamed"
+            )
+            await self.hass.async_block_till_done()
+            self.assertEqual(len(calls), 2)
+            failed = await self.send("homekit")
+        self.assertEqual(failed["selected"], ["button.renamed"])
+        self.assertEqual(failed.get("message"), "hkReloadFailed")
+        recovered = await self.send("homekit")
+        self.assertNotIn(recovered.get("message"), ("hkNoReload", "hkReloadFailed"))
+        self.assertEqual(recovered["revision"], failed["revision"])
+        await self.send("homekit")
+        self.assertEqual(len(calls), 4)
+
+    async def test_homekit_legacy_list_requires_explicit_reselection(self):
+        first, _ = self.homekit_buttons()
+        source = Path(self.directory, "homekit.yaml")
+        export = Path(self.directory, "homekit_ads.yaml")
+        manual = source.read_text()
+        source.write_text(
+            manual.replace(
+                "    include_entities:",
+                "    include_entity_globs: !include homekit_ads.yaml\n    include_entities:",
+            )
+        )
+        legacy = homekit_export._encoded({first.entity_id})
+        export.write_text(legacy)
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertEqual(source.read_text(), manual)
+        self.assertEqual(export.read_text(), legacy)
+        view = await restarted.async_settings()
+        self.assertTrue(view["reselect"])
+        self.assertFalse(view["enabled"])
+        self.assertEqual(view["selected"], [])
+        saved = await restarted.async_settings(
+            {
+                "enabled": True,
+                "revision": view["revision"],
+                "selected": [first.entity_id],
+            }
+        )
+        self.assertTrue(saved["enabled"])
+        self.assertNotIn("reselect", saved)
+        self.assertNotIn("bindings", saved)
+        self.assertIn(first.id, export.read_text())
+
+    async def test_homekit_tampered_registry_id_is_never_used(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        export = Path(self.directory, "homekit_ads.yaml")
+        text = export.read_text()
+        self.assertIn(first.id, text)
+        modified = text.replace(first.id, second.id)
+        export.write_text(modified)
+        self.assertEqual((await self.send("homekit"))["error"], "hkOwned")
+        self.assertEqual(export.read_text(), modified)
+
+    async def test_homekit_reload_status_and_manual_entries(self):
+        source = Path(self.directory) / "homekit.yaml"
+        source.write_text(
+            "- name: Home Assistant\n  filter:\n    include_entities: [light.etuovi]\n"
+        )
+        self.entry.options = {
+            "device_profiles": [
+                {
+                    "id": "etuovi",
+                    "profile_type": "light",
+                    "name": "Etuovi",
+                    "on_off": {"name": "MAIN.on", "type": "BOOL"},
+                }
+            ]
+        }
+        light = er.async_get(self.hass).async_get_or_create(
+            "light",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "etuovi", "light"),
+            config_entry=self.entry,
+            suggested_object_id="etuovi",
+        )
+        current = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[light.entity_id],
+            revision=current["revision"],
+        )
+        self.assertEqual(saved["message"], "hkNoReload")
+        self.assertEqual(saved["selected"], [])
+        self.assertEqual(saved["manual"], ["light.etuovi"])
+
+        async def failed_reload(call):
+            raise HomeAssistantError("simulated failure")
+
+        self.hass.services.async_register("homekit", "reload", failed_reload)
+        with self.assertLogs(
+            "custom_components.ads_multi.homekit_export", level="ERROR"
+        ):
+            result = await self.send(
+                "save_homekit", enabled=False, selected=[], revision=saved["revision"]
+            )
+        self.assertEqual(result["message"], "hkReloadFailed")
+        self.assertNotIn("!include", source.read_text())
+
+    async def test_homekit_export_multiple_plcs_permissions_and_registry_changes(self):
+        from homeassistant.helpers.entityfilter import FILTER_SCHEMA
+        from homeassistant.util.yaml import load_yaml
+
+        with self.assertRaises(Unauthorized):
+            self.send("homekit", admin=False)
+        with self.assertRaises(Unauthorized):
+            self.send(
+                "save_homekit",
+                admin=False,
+                enabled=True,
+                selected=[],
+                revision="ignored",
+            )
+        root = Path(self.directory)
+        source = root / "homekit.yaml"
+        export = root / "homekit_ads.yaml"
+        self.assertEqual((await self.send("homekit"))["error"], "hkMissing")
+        self.assertFalse(export.exists())
+        original = """# Example for HomeKit setup
+- name: Home Assistant
+  filter:
+    include_entities:
+      - light.etuovi
+      # Sauna
+      - sensor.sauna_lampotila
+      - select.iv_kone_1_mode
+  entity_config:
+    light.etuovi:
+      name: Etuovi
+"""
+        source.write_text(original)
+        (root / "configuration.yaml").write_text("homekit: !include homekit.yaml\n")
+        registry = er.async_get(self.hass)
+        self.entry.options = {
+            "device_profiles": [
+                {
+                    "profile_type": "light",
+                    "id": "porch",
+                    "name": "Porch",
+                    "on_off": {"name": "MAIN.bOn", "type": "BOOL"},
+                    "entities": [
+                        {
+                            "name": "MAIN.reset",
+                            "kind": "button",
+                            "type": "BOOL",
+                            "friendly_name": "Reset",
+                        }
+                    ],
+                },
+            ]
+        }
+        second = SimpleNamespace(
+            **{
+                **vars(self.entry),
+                "entry_id": "second",
+                "data": {"plc_name": "Garage"},
+                "options": {"variables": [{"name": "GVL.Door", "type": "BOOL"}]},
+            }
+        )
+        entries = {item.entry_id: item for item in (self.entry, second)}
+        self.hass.config_entries.async_get_entry = entries.get
+        self.hass.config_entries.async_get_known_entry = entries.__getitem__
+        self.hass.config_entries.async_entries = lambda domain: (
+            [self.entry, second] if domain == DOMAIN else []
+        )
+        light = registry.async_get_or_create(
+            "light",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "porch", "light"),
+            config_entry=self.entry,
+            suggested_object_id="yard",
+        )
+        door = registry.async_get_or_create(
+            "binary_sensor",
+            DOMAIN,
+            entity_unique_id(second.entry_id, "GVL.Door", "binary_sensor"),
+            config_entry=second,
+            suggested_object_id="door",
+        )
+        extra = registry.async_get_or_create(
+            "button",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "light:porch:MAIN.reset", "button"),
+            config_entry=self.entry,
+            suggested_object_id="reset",
+        )
+        registry.async_get_or_create(
+            "sensor", DOMAIN, "unrelated", config_entry=self.entry
+        )
+        settings = await self.send("homekit")
+        self.assertEqual([plc["name"] for plc in settings["plcs"]], ["Garage", "PLC"])
+        self.assertEqual(
+            {row["id"] for plc in settings["plcs"] for row in plc["entities"]},
+            {door.entity_id, light.entity_id, extra.entity_id},
+        )
+        self.assertIn("light.etuovi", settings["manual"])
+        self.assertFalse(settings["enabled"])
+        for invalid in ("light.*", "light.etuovi", "sensor.unrelated"):
+            with self.assertRaisesRegex(HomeAssistantError, "invalid_selection"):
+                await self.send(
+                    "save_homekit",
+                    enabled=True,
+                    selected=[invalid],
+                    revision=settings["revision"],
+                )
+        self.assertFalse(export.exists())
+        self.assertEqual(source.read_text(), original)
+        reloads = []
+
+        async def reload_homekit(call):
+            reloads.append(call)
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        selected = [light.entity_id, door.entity_id]
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=selected,
+            revision=settings["revision"],
+        )
+        self.assertTrue(saved["enabled"])
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual((root / "homekit.yaml.ads_multi.bak").read_text(), original)
+        self.assertEqual(
+            source.read_text().count("include_entity_globs: !include homekit_ads.yaml"),
+            1,
+        )
+        self.assertIn("# Sauna", source.read_text())
+        self.assertEqual(load_yaml(str(export)), sorted(selected))
+        config = load_yaml(str(root / "configuration.yaml"))
+        included = FILTER_SCHEMA(config["homekit"][0]["filter"])
+        for key in [
+            "light.etuovi",
+            "sensor.sauna_lampotila",
+            "select.iv_kone_1_mode",
+            *selected,
+        ]:
+            self.assertTrue(included(key))
+        self.assertFalse(included(extra.entity_id))
+        self.assertFalse(included("light.yard_2"))
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit", enabled=True, selected=[], revision=settings["revision"]
+            )
+        registry.async_update_entity(light.entity_id, new_entity_id="light.renamed")
+        await self.hass.async_block_till_done()
+        self.assertEqual(load_yaml(str(export)), [door.entity_id, "light.renamed"])
+        registry.async_remove(door.entity_id)
+        await self.hass.async_block_till_done()
+        self.assertEqual(load_yaml(str(export)), ["light.renamed"])
+        current = await self.send("homekit")
+        disabled = await self.send(
+            "save_homekit",
+            enabled=False,
+            selected=current["selected"],
+            revision=current["revision"],
+        )
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(source.read_text(), original)
+        self.assertEqual(disabled["selected"], ["light.renamed"])
+        self.assertEqual(len(reloads), 4)
 
     async def test_manager_route_settings_keep_replace_and_clear_the_password(self):
         stored_password = "existing test credential"
@@ -611,14 +1380,277 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["lights"][0]["id"], hall["id"])
         self.assertEqual(updated["lights"][0]["name"], "Entrance")
 
-    async def test_catalog_cache_and_preview_only_use_selected_published_values(self):
-        plc = Mock()
-        plc.get_all_symbols.return_value = [
-            ads_symbol(plc, "GVL.State", "BOOL"),
-            ads_symbol(plc, "GVL.Level", "REAL"),
-        ]
-        plc.read_by_name.side_effect = [True, float("nan")]
+    async def test_light_template_extra_entities_and_rgb_round_trip(self):
+        template = {
+            "name": "RGB",
+            "mapping": {
+                "on_off": {"name": "on"},
+                "red": {"name": "r", "type": "BYTE", "feedback": {"name": "actualR"}},
+                "green": {"name": "g", "type": "BYTE"},
+                "blue": {"name": "b", "type": "BYTE"},
+                "entities": [
+                    {
+                        "kind": "sensor",
+                        "friendly_name": "Runtime",
+                        "name": "seconds",
+                        "type": "DWORD",
+                        "unit": "s",
+                    },
+                    {
+                        "kind": "button",
+                        "friendly_name": "Reset",
+                        "name": "reset",
+                        "type": "BOOL",
+                    },
+                ],
+            },
+        }
+        original = await self.send("configuration")
+        saved = await self.send(
+            "save_template", revision=original["revision"], template=template
+        )
+        result = await self.send(
+            "save_lights",
+            revision=saved["revision"],
+            template="RGB",
+            lights=[
+                {"name": "Hall", "base": "Lights[1]"},
+                {"name": "Porch", "base": "Lights[2]", "mapping": {"entities": None}},
+            ],
+        )
+        hall, porch = result["lights"]
+        self.assertEqual(hall["red"]["feedback"]["name"], "Lights[1].actualR")
+        self.assertEqual(hall["blue"]["max"], 255)
+        self.assertEqual(
+            [item["name"] for item in hall["entities"]],
+            ["Lights[1].seconds", "Lights[1].reset"],
+        )
+        self.assertEqual(
+            result["entities"][0]["platforms"], ("light", "sensor", "button")
+        )
+        self.assertNotIn("entities", porch)
+        restored = _validate_import_payload(_entry_to_export_payload(self.entry))
+        self.assertEqual(restored["device_profiles"], result["lights"])
+        self.assertEqual(restored["light_templates"], result["templates"])
+
+        flow = AdsMultiOptionsFlow()
+        flow._variables = []
+        flow._device_profiles = result["lights"]
+        defaults = flow._light_form_defaults(hall)
+        data = flow._light_form_schema({}, defaults)(defaults)
+        errors, updated = flow._validate_and_build_light_profile(data, "Hall")
+        self.assertEqual(errors, {})
+        self.assertEqual(updated, hall)
+        data["blue_symbol"] = ""
+        errors, _ = flow._validate_and_build_light_profile(data, "Hall")
+        self.assertIn("red_symbol", errors)
+
+    async def test_light_sensor_must_match_feedback_type(self):
+        original = await self.send("configuration")
+        sensor = {
+            "kind": "sensor",
+            "friendly_name": "Actual",
+            "name": "MAIN.actual",
+            "type": "WORD",
+        }
+        mapping = {
+            "on_off": {"name": "on"},
+            "brightness": {
+                "name": "dim",
+                "type": "BYTE",
+                "feedback": {"name": "MAIN.actual", "type": "INT"},
+            },
+            "entities": [sensor],
+        }
+        light = {"name": "Hall", "mapping": mapping}
+        for command, args in (
+            ("save_template", {"template": light}),
+            ("save_lights", {"lights": [light]}),
+        ):
+            with (
+                self.subTest(command=command),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+            ):
+                await self.send(command, revision=original["revision"], **args)
+        self.assertEqual(self.entry.options, {})
+
+        sensor["type"] = "INT"
+        result = await self.send(
+            "save_lights", revision=original["revision"], lights=[light]
+        )
+        self.assertEqual(result["lights"][0]["entities"][0]["type"], "INT")
+        payload = _entry_to_export_payload(self.entry)
+        payload["device_profiles"][0]["entities"][0]["type"] = "WORD"
+        with self.assertRaisesRegex(ValueError, "MAIN.actual"):
+            _validate_import_payload(payload)
+
+    async def test_sensor_type_conflict_across_lights_is_rejected(self):
+        original = await self.send("configuration")
+        hall = {
+            "name": "Hall",
+            "mapping": {"on_off": {"name": "on"}, "brightness": {"name": "MAIN.dim"}},
+        }
+        porch = {
+            "name": "Porch",
+            "mapping": {
+                "on_off": {"name": "other"},
+                "entities": [
+                    {
+                        "kind": "sensor",
+                        "friendly_name": "Dim",
+                        "name": "main.DIM",
+                        "type": "WORD",
+                    }
+                ],
+            },
+        }
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"):
+            await self.send(
+                "save_lights", revision=original["revision"], lights=[hall, porch]
+            )
+        self.assertEqual(self.entry.options, {})
+
+    async def test_variable_type_conflict_with_light_is_rejected_in_both_editors(self):
+        original = await self.send("configuration")
+        light = {
+            "name": "Hall",
+            "mapping": {"on_off": {"name": "on"}, "brightness": {"name": "MAIN.dim"}},
+        }
+        saved = await self.send(
+            "save_lights", revision=original["revision"], lights=[light]
+        )
+        variable = {"name": "MAIN.dim", "type": "WORD"}
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_variable"):
+            await self.send(
+                "save_variable", revision=saved["revision"], variable=variable
+            )
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_conflict"
+        flow.context = {}
+        await flow.async_step_init()
+        form = await flow.async_step_add_variable(variable)
+        self.assertEqual(form["errors"], {"type": "symbol_type_conflict"})
+
+        self.entry.options = {"variables": [variable]}
+        view = await self.send("configuration")
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"):
+            await self.send("save_lights", revision=view["revision"], lights=[light])
+        await flow.async_step_init()
+        errors, _ = flow._validate_and_build_light_profile(
+            {
+                "profile_name": "Hall",
+                "on_off_symbol": "on",
+                "brightness_symbol": "MAIN.dim",
+            }
+        )
+        self.assertEqual(errors, {"base": "symbol_type_conflict"})
+
+    async def test_native_save_rechecks_types_after_concurrent_light_addition(self):
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_concurrent_types"
+        flow.context = {}
+        await flow.async_step_init()
+        flow._variables.append({"name": "dim", "type": "WORD"})
+        original = await self.send("configuration")
+        await self.send(
+            "save_lights",
+            revision=original["revision"],
+            lights=[
+                {
+                    "name": "Hall",
+                    "mapping": {
+                        "on_off": {"name": "on"},
+                        "brightness": {"name": "dim"},
+                    },
+                }
+            ],
+        )
+        result = await flow._save_and_finish("variables")
+        self.assertEqual(result["reason"], "configuration_changed")
+        self.assertNotIn("variables", self.entry.options)
+
+    async def test_rgb_commands_cannot_overlap_other_light_controls(self):
+        original = await self.send("configuration")
+        flow = AdsMultiOptionsFlow()
+        flow._variables = []
+        flow._device_profiles = []
+        for control, channel in (
+            ("brightness", "red"),
+            ("color_temp", "green"),
+            ("on_off", "blue"),
+        ):
+            mapping = {
+                "on_off": {"name": "on"},
+                "red": {"name": "r"},
+                "green": {"name": "g"},
+                "blue": {"name": "b"},
+                control: {"name": "MAIN.shared"},
+                channel: {"name": "main.SHARED"},
+            }
+            light = {"name": "Hall", "mapping": mapping}
+            for command, args in (
+                ("save_template", {"template": light}),
+                ("save_lights", {"lights": [light]}),
+            ):
+                with (
+                    self.subTest(control=control, command=command),
+                    self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+                ):
+                    await self.send(command, revision=original["revision"], **args)
+            errors, _ = flow._validate_and_build_light_profile(
+                {
+                    "profile_name": "Hall",
+                    **{
+                        f"{key}_symbol": point["name"] for key, point in mapping.items()
+                    },
+                }
+            )
+            self.assertEqual(errors, {"red_symbol": "invalid_rgb"})
+        self.assertEqual(self.entry.options, {})
+
+    async def test_invalid_light_mappings_leave_the_configuration_unchanged(self):
+        original = await self.send("configuration")
+        sensor = {
+            "kind": "sensor",
+            "friendly_name": "Cycles",
+            "name": "count",
+            "type": "DINT",
+        }
+        for invalid in (
+            {"red": {"name": "r"}},
+            {"red": {"name": "r"}, "green": {"name": "g"}, "blue": {"name": "R"}},
+            {"entities": [sensor, sensor]},
+            {"entities": [{**sensor, "type": "BOOL"}]},
+            {"entities": [{**sensor, "kind": "button"}]},
+            {"entities": [{**sensor, "kind": "button", "type": "BOOL", "name": "on"}]},
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+            ):
+                await self.send(
+                    "save_lights",
+                    revision=original["revision"],
+                    lights=[
+                        {"name": "Valid", "mapping": {"on_off": {"name": "ok"}}},
+                        {
+                            "name": "Invalid",
+                            "mapping": {"on_off": {"name": "on"}, **invalid},
+                        },
+                    ],
+                )
+            self.assertEqual(self.entry.options, {})
+
+    def setup_catalog(self, *symbols):
         from datetime import timedelta
+
+        frame.async_setup(self.hass)
+        plc = Mock()
+        plc.get_all_symbols.return_value = [ads_symbol(plc, *item) for item in symbols]
 
         coordinator = AdsPlcCoordinator(
             self.hass,
@@ -630,6 +1662,85 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
             timedelta(seconds=30),
         )
         self.hass.data[DOMAIN][self.entry.entry_id] = {"coordinator": coordinator}
+        return plc
+
+    async def test_loaded_catalog_rejects_mistyped_manual_symbols(self):
+        plc = self.setup_catalog(("MAIN.seconds", "DWORD"), ("MAIN.reset", "BOOL"))
+        await self.send("symbols")
+        current = await self.send("configuration")
+        revision = current["revision"]
+        button = {
+            "kind": "button",
+            "friendly_name": "Reset",
+            "name": " main.Seconds ",
+            "type": "BOOL",
+        }
+        mapping = {"on_off": {"name": "MAIN.on"}, "entities": [button]}
+        for invalid in (
+            mapping,
+            {"on_off": {"name": "MAIN.seconds"}},
+            {"on_off": {"name": "MAIN.on", "feedback": {"name": "MAIN.seconds"}}},
+            {
+                "on_off": {"name": "MAIN.on"},
+                "brightness": {"name": "MAIN.seconds", "type": "INT"},
+            },
+        ):
+            with (
+                self.subTest(mapping=invalid),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping.*DWORD"),
+            ):
+                await self.send(
+                    "save_lights",
+                    revision=revision,
+                    lights=[{"name": "Hall", "mapping": invalid}],
+                )
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_variable.*DWORD"):
+            await self.send(
+                "save_variable",
+                revision=revision,
+                variable={"name": "MAIN.seconds", "type": "BOOL"},
+            )
+        self.assertEqual(self.entry.options, {})
+
+        button["name"] = "MAIN.manualReset"
+        saved = await self.send(
+            "save_lights",
+            revision=revision,
+            lights=[{"name": "Hall", "mapping": mapping}],
+        )
+        self.assertEqual(saved["lights"][0]["entities"], [button])
+        plc.get_all_symbols.assert_called_once()
+
+    async def test_loaded_catalog_checks_resolved_template_paths(self):
+        self.setup_catalog(("MAIN.seconds", "DWORD"))
+        await self.send("symbols")
+        current = await self.send("configuration")
+        template = {"name": "Switch", "mapping": {"on_off": {"name": "seconds"}}}
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping.*DWORD"):
+            await self.send(
+                "save_template",
+                revision=current["revision"],
+                template=template,
+                base="MAIN",
+            )
+        saved = await self.send(
+            "save_template", revision=current["revision"], template=template
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping.*DWORD"):
+            await self.send(
+                "save_lights",
+                revision=saved["revision"],
+                template="Switch",
+                lights=[
+                    {"name": "Hall", "base": "UNKNOWN"},
+                    {"name": "Porch", "base": "MAIN"},
+                ],
+            )
+        self.assertEqual((await self.send("configuration"))["lights"], [])
+
+    async def test_catalog_cache_and_preview_only_use_selected_published_values(self):
+        plc = self.setup_catalog(("GVL.State", "BOOL"), ("GVL.Level", "REAL"))
+        plc.read_by_name.side_effect = [True, float("nan")]
         first, second = await asyncio.gather(self.send("symbols"), self.send("symbols"))
         self.assertEqual(first, second)
         plc.get_all_symbols.assert_called_once()

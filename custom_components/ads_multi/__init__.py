@@ -43,6 +43,11 @@ from .helpers import (
     resolve_local_ip,
     sender_ams_from_ip,
 )
+from .homekit_export import get_homekit_export
+from .managed_entities import (
+    async_track_entities,
+    detach_legacy_light_devices,
+)
 from .panel import async_register_symbol_panel
 from .settings import async_export_settings_to_yaml, async_register_settings_services
 
@@ -60,7 +65,8 @@ async def async_setup(
     config: dict[str, Any],  # noqa: ARG001 - HA setup callback signature.
 ) -> bool:
     """Alusta integraation domain-tason palvelut."""
-    domain_state(hass)
+    async_track_entities(hass)
+    await get_homekit_export(hass).async_start()
     await async_register_settings_services(hass)
     if "frontend" in hass.config.components:
         await async_register_symbol_panel(hass)
@@ -93,6 +99,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     await async_register_settings_services(hass)
 
+    detach_legacy_light_devices(hass, entry.entry_id)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     plc_name = entry.data[CONF_PLC_NAME]

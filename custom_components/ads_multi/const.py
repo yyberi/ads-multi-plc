@@ -36,13 +36,15 @@ LIGHT_KEY_FEEDBACK = "feedback"
 LIGHT_KEY_ON_OFF = "on_off"
 LIGHT_KEY_BRIGHTNESS = "brightness"
 LIGHT_KEY_COLOR_TEMP = "color_temp"
+LIGHT_RGB_KEYS = ("red", "green", "blue")
+LIGHT_ENTITIES = "entities"
 
 # Oletusarvot
 DEFAULT_PORT = 851
 DEFAULT_UPDATE_INTERVAL = 30  # sekuntia
 
 # Entiteettityypit joita tuetaan
-PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "light"]
+PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "light", "button"]
 
 # Asetusten varmuuskopiointi / palautus
 DEFAULT_SETTINGS_FILE = f"{DOMAIN}_settings.yaml"

@@ -272,14 +272,11 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         handler, schema = self.hass.data["websocket_api"][
             f"{DOMAIN}/symbol_browser/{command}"
         ]
-        message = schema(
-            {
-                "id": 1,
-                "type": f"{DOMAIN}/symbol_browser/{command}",
-                "entry_id": self.entry.entry_id,
-                **fields,
-            }
-        )
+        message = {"id": 1, "type": f"{DOMAIN}/symbol_browser/{command}", **fields}
+        if command not in {"homekit", "save_homekit"}:
+            message["entry_id"] = self.entry.entry_id
+        if schema is not False:
+            message = schema(message)
         response = self.hass.loop.create_future()
         connection = SimpleNamespace(
             user=SimpleNamespace(is_admin=admin),
@@ -321,6 +318,215 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
                 revision="ignored",
                 lights=[{"name": "Light"}],
             )
+
+    async def test_homekit_reload_status_and_manual_entries(self):
+        source = Path(self.directory) / "homekit.yaml"
+        source.write_text(
+            "- name: Home Assistant\n  filter:\n    include_entities: [light.etuovi]\n"
+        )
+        self.entry.options = {
+            "device_profiles": [
+                {
+                    "id": "etuovi",
+                    "profile_type": "light",
+                    "name": "Etuovi",
+                    "on_off": {"name": "MAIN.on", "type": "BOOL"},
+                }
+            ]
+        }
+        light = er.async_get(self.hass).async_get_or_create(
+            "light",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "etuovi", "light"),
+            config_entry=self.entry,
+            suggested_object_id="etuovi",
+        )
+        current = await self.send("homekit")
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[light.entity_id],
+            revision=current["revision"],
+        )
+        self.assertEqual(saved["message"], "hkNoReload")
+        self.assertEqual(saved["selected"], [])
+        self.assertEqual(saved["manual"], ["light.etuovi"])
+
+        async def failed_reload(call):
+            raise HomeAssistantError("simulated failure")
+
+        self.hass.services.async_register("homekit", "reload", failed_reload)
+        with self.assertLogs(
+            "custom_components.ads_multi.homekit_export", level="ERROR"
+        ):
+            result = await self.send(
+                "save_homekit", enabled=False, selected=[], revision=saved["revision"]
+            )
+        self.assertEqual(result["message"], "hkReloadFailed")
+        self.assertNotIn("!include", source.read_text())
+
+    async def test_homekit_export_multiple_plcs_permissions_and_registry_changes(self):
+        from homeassistant.helpers.entityfilter import FILTER_SCHEMA
+        from homeassistant.util.yaml import load_yaml
+
+        with self.assertRaises(Unauthorized):
+            self.send("homekit", admin=False)
+        with self.assertRaises(Unauthorized):
+            self.send(
+                "save_homekit",
+                admin=False,
+                enabled=True,
+                selected=[],
+                revision="ignored",
+            )
+        root = Path(self.directory)
+        source = root / "homekit.yaml"
+        export = root / "homekit_ads.yaml"
+        self.assertEqual((await self.send("homekit"))["error"], "hkMissing")
+        self.assertFalse(export.exists())
+        original = """# Example for HomeKit setup
+- name: Home Assistant
+  filter:
+    include_entities:
+      - light.etuovi
+      # Sauna
+      - sensor.sauna_lampotila
+      - select.iv_kone_1_mode
+  entity_config:
+    light.etuovi:
+      name: Etuovi
+"""
+        source.write_text(original)
+        (root / "configuration.yaml").write_text("homekit: !include homekit.yaml\n")
+        registry = er.async_get(self.hass)
+        self.entry.options = {
+            "device_profiles": [
+                {
+                    "profile_type": "light",
+                    "id": "porch",
+                    "name": "Porch",
+                    "on_off": {"name": "MAIN.bOn", "type": "BOOL"},
+                    "entities": [
+                        {
+                            "name": "MAIN.reset",
+                            "kind": "button",
+                            "type": "BOOL",
+                            "friendly_name": "Reset",
+                        }
+                    ],
+                },
+            ]
+        }
+        second = SimpleNamespace(
+            **{
+                **vars(self.entry),
+                "entry_id": "second",
+                "data": {"plc_name": "Garage"},
+                "options": {"variables": [{"name": "GVL.Door", "type": "BOOL"}]},
+            }
+        )
+        entries = {item.entry_id: item for item in (self.entry, second)}
+        self.hass.config_entries.async_get_entry = entries.get
+        self.hass.config_entries.async_get_known_entry = entries.__getitem__
+        self.hass.config_entries.async_entries = lambda domain: (
+            [self.entry, second] if domain == DOMAIN else []
+        )
+        light = registry.async_get_or_create(
+            "light",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "porch", "light"),
+            config_entry=self.entry,
+            suggested_object_id="yard",
+        )
+        door = registry.async_get_or_create(
+            "binary_sensor",
+            DOMAIN,
+            entity_unique_id(second.entry_id, "GVL.Door", "binary_sensor"),
+            config_entry=second,
+            suggested_object_id="door",
+        )
+        extra = registry.async_get_or_create(
+            "button",
+            DOMAIN,
+            entity_unique_id(self.entry.entry_id, "light:porch:MAIN.reset", "button"),
+            config_entry=self.entry,
+            suggested_object_id="reset",
+        )
+        registry.async_get_or_create(
+            "sensor", DOMAIN, "unrelated", config_entry=self.entry
+        )
+        settings = await self.send("homekit")
+        self.assertEqual([plc["name"] for plc in settings["plcs"]], ["Garage", "PLC"])
+        self.assertEqual(
+            {row["id"] for plc in settings["plcs"] for row in plc["entities"]},
+            {door.entity_id, light.entity_id, extra.entity_id},
+        )
+        self.assertIn("light.etuovi", settings["manual"])
+        self.assertFalse(settings["enabled"])
+        for invalid in ("light.*", "light.etuovi", "sensor.unrelated"):
+            with self.assertRaisesRegex(HomeAssistantError, "invalid_selection"):
+                await self.send(
+                    "save_homekit",
+                    enabled=True,
+                    selected=[invalid],
+                    revision=settings["revision"],
+                )
+        self.assertFalse(export.exists())
+        self.assertEqual(source.read_text(), original)
+        reloads = []
+
+        async def reload_homekit(call):
+            reloads.append(call)
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        selected = [light.entity_id, door.entity_id]
+        saved = await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=selected,
+            revision=settings["revision"],
+        )
+        self.assertTrue(saved["enabled"])
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual((root / "homekit.yaml.ads_multi.bak").read_text(), original)
+        self.assertEqual(
+            source.read_text().count("include_entity_globs: !include homekit_ads.yaml"),
+            1,
+        )
+        self.assertIn("# Sauna", source.read_text())
+        self.assertEqual(load_yaml(str(export)), sorted(selected))
+        config = load_yaml(str(root / "configuration.yaml"))
+        included = FILTER_SCHEMA(config["homekit"][0]["filter"])
+        for key in [
+            "light.etuovi",
+            "sensor.sauna_lampotila",
+            "select.iv_kone_1_mode",
+            *selected,
+        ]:
+            self.assertTrue(included(key))
+        self.assertFalse(included(extra.entity_id))
+        self.assertFalse(included("light.yard_2"))
+        with self.assertRaisesRegex(HomeAssistantError, "hkChanged"):
+            await self.send(
+                "save_homekit", enabled=True, selected=[], revision=settings["revision"]
+            )
+        registry.async_update_entity(light.entity_id, new_entity_id="light.renamed")
+        await self.hass.async_block_till_done()
+        self.assertEqual(load_yaml(str(export)), [door.entity_id, "light.renamed"])
+        registry.async_remove(door.entity_id)
+        await self.hass.async_block_till_done()
+        self.assertEqual(load_yaml(str(export)), ["light.renamed"])
+        current = await self.send("homekit")
+        disabled = await self.send(
+            "save_homekit",
+            enabled=False,
+            selected=current["selected"],
+            revision=current["revision"],
+        )
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(source.read_text(), original)
+        self.assertEqual(disabled["selected"], ["light.renamed"])
+        self.assertEqual(len(reloads), 4)
 
     async def test_manager_route_settings_keep_replace_and_clear_the_password(self):
         stored_password = "existing test credential"

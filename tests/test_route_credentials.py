@@ -565,6 +565,7 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.config_entries.options.async_configure(
             form["flow_id"], {"profile_name": "Hall_1", "on_off_symbol": "fourth"}
         )
+        await self.hass.async_block_till_done()
         self.assertEqual(
             [profile["id"] for profile in entry.options["device_profiles"]],
             ["hall_1", "hall_1_3", "hall_1_2", "hall_1_4"],

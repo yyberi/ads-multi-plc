@@ -73,6 +73,8 @@ _PROTECTED_YAML_FILES = {
     "automations.yaml",
     "configuration.yaml",
     "customize.yaml",
+    "homekit.yaml",
+    "homekit_ads.yaml",
     "scenes.yaml",
     "scripts.yaml",
     "secrets.yaml",

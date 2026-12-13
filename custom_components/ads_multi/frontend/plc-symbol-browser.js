@@ -1,3 +1,4 @@
+import { homekitView } from "./homekit.js";
 import { strings } from "./strings.js";
 import { SymbolTree } from "./symbol-tree.js";
 import { button, element, field, icon, select, text } from "./ui.js";
@@ -5,7 +6,7 @@ import { button, element, field, icon, select, text } from "./ui.js";
 const DOMAIN = "ads_multi";
 const API = DOMAIN + "/symbol_browser/";
 const HA_SETTINGS = "/config/integrations/integration/ads_multi";
-const TABS = ["controllers", "entities", "templates", "symbols", "diagnostics"];
+const TABS = ["controllers", "entities", "templates", "homekit", "symbols", "diagnostics"];
 const RGB = ["red", "green", "blue"];
 const ROLES = ["on_off", "brightness", "color_temp", ...RGB];
 const NUMERIC_TYPES = ["BYTE", "WORD", "DWORD", "INT", "DINT", "REAL", "LREAL"];
@@ -181,7 +182,7 @@ class AdsMultiManager extends HTMLElement {
       const configuration = await this.call("configuration", { entry_id: id });
       if (revision !== this.revision) return;
       this.configuration = configuration;
-      if (this.tab !== "symbols") this.render();
+      if (this.tab !== "symbols" && this.tab !== "homekit") this.render();
     } catch (error) {
       if (revision === this.revision) this.tell(this.status, error.message || this.t("failed"), true);
     }
@@ -201,6 +202,10 @@ class AdsMultiManager extends HTMLElement {
     this.renderSummary();
     if (this.tab === "controllers" || this.tab === "diagnostics") {
       this.workspace.replaceChildren(this.controllers(this.tab === "diagnostics"));
+      return;
+    }
+    if (this.tab === "homekit") {
+      this.workspace.replaceChildren(homekitView(this));
       return;
     }
     const toolbar = element("div", { class: "toolbar" }, this.plcSelector());

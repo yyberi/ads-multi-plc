@@ -42,6 +42,7 @@ from .const import (
 )
 from .entity_profiles import ensure_profile_ids, get_profiles_by_type
 from .helpers import effective_option, normalize_variables
+from .homekit_export import ExportError, get_homekit_export
 from .light_profiles import (
     LIGHT_MAPPING,
     LIGHT_POINT_KEYS,
@@ -105,6 +106,8 @@ async def async_register_symbol_panel(hass: HomeAssistant) -> None:
     )
     for command in (
         _list_plcs,
+        _homekit,
+        _save_homekit,
         _add_plc,
         _remove_plc,
         _configuration,
@@ -645,3 +648,75 @@ async def _remove_items(
                 hass, entry.entry_id, row["id"], row["platforms"]
             )
     connection.send_result(msg["id"], _configuration_payload(hass, entry))
+
+
+def _homekit_plcs(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """List configured entities with their actual registry IDs across all PLCs."""
+    registry = er.async_get(hass)
+    plcs = []
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        entities = []
+        for row in managed_rows(_get_configuration(entry)):
+            members = row.get("members") or [
+                (row["id"], platform) for platform in row["platforms"]
+            ]
+            for key, platform in members:
+                ids = registered_ids(registry, entry.entry_id, key, (platform,))
+                entity = registry.async_get(ids[0]) if ids else None
+                entities.append(
+                    {
+                        "name": (entity.name or entity.original_name)
+                        if entity and (entity.name or entity.original_name)
+                        else row["name"],
+                        "platform": platform,
+                        "id": entity.entity_id if entity else None,
+                        "disabled": not entity or entity.disabled,
+                    }
+                )
+        plcs.append(
+            {"name": entry.data.get(CONF_PLC_NAME, entry.title), "entities": entities}
+        )
+    return sorted(plcs, key=lambda plc: plc["name"].casefold())
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{_PREFIX}/homekit"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _homekit(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Show the global export configuration without changing files."""
+    try:
+        settings = await get_homekit_export(hass).async_settings()
+    except ExportError as err:
+        settings = {"error": str(err)}
+    connection.send_result(msg["id"], {**settings, "plcs": _homekit_plcs(hass)})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{_PREFIX}/save_homekit",
+        vol.Required("enabled"): bool,
+        vol.Required("selected"): [str],
+        vol.Required("revision"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _save_homekit(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Accept only user-configured ADS entities, never arbitrary glob patterns."""
+    plcs = _homekit_plcs(hass)
+    allowed = {
+        row["id"] for plc in plcs for row in plc["entities"] if not row["disabled"]
+    }
+    if not set(msg["selected"]) <= allowed:
+        connection.send_error(msg["id"], "invalid_selection", "hkChanged")
+        return
+    try:
+        settings = await get_homekit_export(hass).async_settings(msg)
+    except ExportError as err:
+        connection.send_error(msg["id"], "homekit_error", str(err))
+        return
+    connection.send_result(msg["id"], {**settings, "plcs": plcs})

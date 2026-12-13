@@ -196,3 +196,18 @@ legend { padding: 0 6px; }
   .symbol-name ha-icon { --mdc-icon-size: 14px; }
   .tree-group { margin-inline-start: 6px; }
 }
+
+.hk-form { border: 0; padding: 0; }
+.hk-details { margin: 12px 0; color: var(--muted); font-size: 0.88rem; overflow-wrap: anywhere; }
+.hk-details summary { cursor: pointer; color: var(--accent); }
+.hk-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.hk-count { color: var(--muted); font-size: 0.88rem; margin-inline-start: auto; }
+.hk-form input[type="search"] { margin: 6px 0 16px; }
+.hk-form h3 { margin-bottom: 12px; overflow-wrap: anywhere; }
+.hk-entity:not([hidden]) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.hk-entity { padding-block: 10px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.hk-note { color: var(--muted); font-size: 0.76rem; max-width: 9rem; }
+@media (max-width: 640px) {
+  .hk-controls button { width: 100%; }
+  .hk-note { grid-column: 2; max-width: none; }
+}

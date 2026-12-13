@@ -185,6 +185,67 @@ class LightMappingTests(unittest.TestCase):
         self.assertEqual(set(changed), {"on_off", "entities"})
         self.assertEqual(changed["entities"], saved["entities"][1:])
 
+    def test_homekit_cross_plc_export_and_disable(self):
+        page = self.page
+        page.set_default_timeout(3000)
+        page.evaluate(
+            """() => {
+                const panel = document.createElement("ads-multi-symbol-browser");
+                window.requests = [];
+                const config = {
+                    enabled: false, manual: ["light.etuovi"], domains: [], revision: "a", selected: [],
+                    plcs: [
+                        {name: "TALO-CX7000", entities: [
+                            {name: "Etuovi", id:"light.etuovi", platform:"light"},
+                            {name: "Piha", id:"light.piha", platform:"light"},
+                            {name: "Nollaus", id:"button.reset", platform:"button"},
+                        ]},
+                        {name: "AUTOTALLI", entities: [
+                            {name: "Ovi", id:"binary_sensor.ovi", platform:"binary_sensor"},
+                            {name: "Valo", id:null, disabled:true, platform:"light"},
+                        ]}
+                    ]
+                };
+                panel.hass = {language: "fi", callWS: async (req) => {
+                    const op = req.type.split("/").pop();
+                    if (op === "save_homekit") {
+                        window.requests.push(req);
+                        Object.assign(config, { enabled:req.enabled, selected:req.selected, revision:"b", message:"saved" });
+                    }
+                    return {get:{name:"Beckhoff ADS (Multi-PLC)"}, plcs:[{id:"test",name:"PLC",entity_count:5}],
+                        configuration:{templates:[], entities:[]}, homekit:config, save_homekit:config}[op];
+                }};
+                document.body.replaceChildren(panel);
+            }"""
+        )
+        page.get_by_role("button", name="HomeKit", exact=True).click()
+        toggle = page.get_by_label("Ota ADS-vienti käyttöön")
+        self.assertFalse(toggle.is_checked())
+        self.assertTrue(page.get_by_label("Piha").is_disabled())
+        toggle.check()
+        self.assertTrue(page.get_by_label("Etuovi").is_checked())
+        self.assertTrue(page.get_by_label("Etuovi").is_disabled())
+        page.get_by_label("Piha").check()
+        search = page.locator(".homekit input[type=search]")
+        search.fill("autotalli")
+        self.assertFalse(page.get_by_label("Piha").is_visible())
+        page.get_by_label("binary_sensor.ovi").check()
+        search.fill("")
+        self.assertEqual(page.locator(".hk-count").inner_text(), "Valittu 2")
+        save = page.get_by_role("button", name="Tallenna ja lataa HomeKit uudelleen")
+        save.click()
+        self.assertEqual(
+            page.evaluate("requests[0].selected"), ["light.piha", "binary_sensor.ovi"]
+        )
+        self.assertTrue(page.get_by_label("Piha").is_checked())
+        self.assertFalse(page.get_by_label("Nollaus").is_checked())
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+        toggle.uncheck()
+        save.click()
+        self.assertFalse(page.evaluate("requests[1].enabled"))
+        self.assertEqual(page.evaluate("requests[1].revision"), "b")
+
     def test_saved_types_match_the_form(self):
         page = self.page
         for mode in ("light", "template", "batch"):

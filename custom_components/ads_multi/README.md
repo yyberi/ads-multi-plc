@@ -88,6 +88,50 @@ A light can use separate command and feedback symbols. An empty feedback field
 uses the command symbol for both. Templates and saved lights are included in
 YAML backups.
 
+## Optional HomeKit export
+
+The **HomeKit** tab in ADS Manager works with an existing
+[HomeKit Bridge](https://www.home-assistant.io/integrations/homekit/) configured
+in YAML. The export is off by default. Keep the following reference in
+`configuration.yaml`.
+
+```yaml
+homekit: !include homekit.yaml
+```
+
+For example, the original `homekit.yaml` might contain this manual list.
+
+```yaml
+- name: Home Assistant
+  filter:
+    include_entities:
+      - cover.garage_door_controller_garage_door
+      - sensor.sauna_lampotila
+      - select.iv_kone_1_mode
+```
+
+1. Open **HomeKit**, enable ADS export and select entities across any PLCs.
+   Entities already shared manually are marked `homekit.yaml` and stay under
+   manual control. To manage one of those entities from ADS Manager, remove
+   its manual entry first and refresh the tab. Keep at least one manual
+   inclusion in place.
+2. Choose **Save and reload HomeKit**. The first edit saves the original as
+   `homekit.yaml.ads_multi.bak`. ADS Manager adds
+   `include_entity_globs: !include homekit_ads.yaml` inside the bridge filter.
+   It writes exact registry IDs to `homekit_ads.yaml` and calls `homekit.reload`
+   when available. HomeKit Bridge determines which entities can appear in
+   Apple Home. Only select a command button if you intend to expose its PLC action.
+3. Disable export and save to remove the include. Your manual entries remain
+   active. The generated list is retained for reuse. Keep both HomeKit files
+   with your Home Assistant backups. Renames and removals in the entity
+   registry update the generated list automatically.
+
+The editor supports one bridge with a block-style filter and a nonempty
+`include_entities` or `include_domains` list. An empty HomeKit filter can
+expose all supported entities. Existing custom glob and exclusion filters,
+multiple bridges and hand-edited export files are left untouched. If HomeKit
+reload is unavailable, check the reference above and restart Home Assistant.
+
 ## Settings Backup / Restore (YAML)
 
 Integration keeps a YAML snapshot of all ADS Multi config entries in:

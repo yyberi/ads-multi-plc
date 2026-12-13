@@ -250,7 +250,7 @@ For example, the original `homekit.yaml` might contain this manual list.
 2. Choose **Save and reload HomeKit**. The first edit saves the original as
    `homekit.yaml.ads_multi.bak`. ADS Manager adds
    `include_entity_globs: !include homekit_ads.yaml` inside the bridge filter.
-   It writes exact registry IDs to `homekit_ads.yaml` and calls `homekit.reload`
+   It writes entity IDs to `homekit_ads.yaml` and calls `homekit.reload`
    when available. HomeKit Bridge determines which entities can appear in
    Apple Home. Only select a command button if you intend to expose its PLC action.
 3. Disable export and save to remove the include. Your manual entries remain
@@ -258,7 +258,15 @@ For example, the original `homekit.yaml` might contain this manual list.
    with your Home Assistant backups. Renames and removals in the entity
    registry update the generated list automatically. If a YAML error interrupts
    an update, fix the file and refresh the HomeKit tab. ADS Manager retries
-   the update using the original registry identities.
+   the update using the original registry identities. If reloading the bridge
+   fails, the HomeKit tab shows a warning. Choose **Reload panel** to retry.
+
+The generated file stores permanent entity registry IDs in a checksummed YAML
+comment alongside the list. At startup ADS Manager follows those IDs through
+renames and drops deleted entities, even if a different PLC command now uses
+the old name. For an older generated list without registry IDs, ADS Manager
+removes the include and leaves the list on disk for reference. Select the
+entities again in the HomeKit tab before enabling export.
 
 The editor supports one bridge with a block-style filter and a nonempty
 `include_entities` or `include_domains` list. An empty HomeKit filter can

@@ -194,6 +194,7 @@ class LightMappingTests(unittest.TestCase):
                 window.requests = [];
                 const config = {
                     enabled: false, manual: ["light.etuovi"], domains: [], revision: "a", selected: ["light.mh4"],
+                    message: "hkReloadFailed",
                     plcs: [
                         {name: "TALO-CX7000", entities: [
                             {name: "Etuovi", id:"light.etuovi", platform:"light"},
@@ -209,6 +210,11 @@ class LightMappingTests(unittest.TestCase):
                 };
                 panel.hass = {language: "fi", callWS: async (req) => {
                     const op = req.type.split("/").pop();
+                    if (op === "homekit") {
+                        const result = {...config};
+                        delete config.message;
+                        return result;
+                    }
                     if (op === "save_homekit") {
                         window.requests.push(req);
                         Object.assign(config, { enabled:req.enabled, selected:req.selected, revision:"b", message:"saved" });
@@ -220,6 +226,12 @@ class LightMappingTests(unittest.TestCase):
             }"""
         )
         page.get_by_role("button", name="HomeKit", exact=True).click()
+        warning = page.get_by_text("HomeKitin uudelleenlataus epäonnistui", exact=False)
+        warning.wait_for()
+        page.locator(".homekit").get_by_role(
+            "button", name="Lataa näkymä uudelleen"
+        ).click()
+        warning.wait_for(state="hidden")
         toggle = page.get_by_label("Ota ADS-vienti käyttöön")
         self.assertFalse(toggle.is_checked())
         self.assertTrue(page.get_by_label("Piha").is_disabled())

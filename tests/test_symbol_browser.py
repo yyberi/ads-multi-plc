@@ -12,6 +12,7 @@ import pyads
 from homeassistant import loader
 from homeassistant.components.frontend import DATA_PANELS
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry as dr
@@ -536,6 +537,163 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(off["enabled"])
         self.assertEqual(off["selected"], [])
         self.assertEqual(source.read_text(), original)
+
+    async def test_homekit_restart_after_failed_button_swap(self):
+        first, second = self.homekit_buttons()
+        source = Path(self.directory, "homekit.yaml")
+        export = Path(self.directory, "homekit_ads.yaml")
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        enabled = source.read_text()
+        source.write_text("[")
+        registry = er.async_get(self.hass)
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            registry.async_update_entity(first.entity_id, new_entity_id="button.moved")
+            registry.async_update_entity(
+                second.entity_id, new_entity_id=first.entity_id
+            )
+            registry.async_update_entity("button.moved", new_entity_id=second.entity_id)
+            await self.hass.async_block_till_done()
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), {first.entity_id}
+        )
+
+        source.write_text(enabled)
+        reloads = []
+
+        async def reload_homekit(_call):
+            reloads.append(homekit_export._selection(export.read_text()))
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertEqual(restarted.tracked, {second.entity_id: first.id})
+        self.assertEqual(
+            homekit_export._selection(export.read_text()), {second.entity_id}
+        )
+        self.assertEqual(
+            (await restarted.async_settings())["selected"], [second.entity_id]
+        )
+        again = homekit_export.HomeKitExport(self.hass)
+        await again.async_start()
+        self.assertEqual(again.tracked, restarted.tracked)
+        self.hass.bus.async_fire(EVENT_HOMEASSISTANT_START)
+        await self.hass.async_block_till_done()
+        self.assertEqual(reloads, [{second.entity_id}])
+
+    async def test_homekit_restart_retries_when_yaml_is_still_invalid(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        source = Path(self.directory, "homekit.yaml")
+        enabled = source.read_text()
+        source.write_text("[")
+        registry = er.async_get(self.hass)
+        with self.assertLogs(homekit_export.__name__, level="WARNING"):
+            registry.async_remove(first.entity_id)
+            registry.async_update_entity(
+                second.entity_id, new_entity_id=first.entity_id
+            )
+            await self.hass.async_block_till_done()
+            restarted = homekit_export.HomeKitExport(self.hass)
+            await restarted.async_start()
+        source.write_text(enabled)
+        self.assertEqual((await restarted.async_settings())["selected"], [])
+        self.assertEqual(restarted.tracked, {})
+
+    async def test_homekit_automatic_reload_failure_is_visible_and_retryable(self):
+        first, _ = self.homekit_buttons()
+        calls = []
+
+        async def reload_homekit(_call):
+            calls.append(None)
+            if len(calls) == 2:
+                raise RuntimeError("simulated integration failure")
+            if len(calls) == 3:
+                raise HomeAssistantError("simulated failure")
+
+        self.hass.services.async_register("homekit", "reload", reload_homekit)
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        with self.assertLogs(homekit_export.__name__, level="ERROR"):
+            er.async_get(self.hass).async_update_entity(
+                first.entity_id, new_entity_id="button.renamed"
+            )
+            await self.hass.async_block_till_done()
+            self.assertEqual(len(calls), 2)
+            failed = await self.send("homekit")
+        self.assertEqual(failed["selected"], ["button.renamed"])
+        self.assertEqual(failed.get("message"), "hkReloadFailed")
+        recovered = await self.send("homekit")
+        self.assertNotIn(recovered.get("message"), ("hkNoReload", "hkReloadFailed"))
+        self.assertEqual(recovered["revision"], failed["revision"])
+        await self.send("homekit")
+        self.assertEqual(len(calls), 4)
+
+    async def test_homekit_legacy_list_requires_explicit_reselection(self):
+        first, _ = self.homekit_buttons()
+        source = Path(self.directory, "homekit.yaml")
+        export = Path(self.directory, "homekit_ads.yaml")
+        manual = source.read_text()
+        source.write_text(
+            manual.replace(
+                "    include_entities:",
+                "    include_entity_globs: !include homekit_ads.yaml\n    include_entities:",
+            )
+        )
+        legacy = homekit_export._encoded({first.entity_id})
+        export.write_text(legacy)
+        restarted = homekit_export.HomeKitExport(self.hass)
+        await restarted.async_start()
+        self.assertEqual(source.read_text(), manual)
+        self.assertEqual(export.read_text(), legacy)
+        view = await restarted.async_settings()
+        self.assertTrue(view["reselect"])
+        self.assertFalse(view["enabled"])
+        self.assertEqual(view["selected"], [])
+        saved = await restarted.async_settings(
+            {
+                "enabled": True,
+                "revision": view["revision"],
+                "selected": [first.entity_id],
+            }
+        )
+        self.assertTrue(saved["enabled"])
+        self.assertNotIn("reselect", saved)
+        self.assertNotIn("bindings", saved)
+        self.assertIn(first.id, export.read_text())
+
+    async def test_homekit_tampered_registry_id_is_never_used(self):
+        first, second = self.homekit_buttons()
+        view = await self.send("homekit")
+        await self.send(
+            "save_homekit",
+            enabled=True,
+            selected=[first.entity_id],
+            revision=view["revision"],
+        )
+        export = Path(self.directory, "homekit_ads.yaml")
+        text = export.read_text()
+        self.assertIn(first.id, text)
+        modified = text.replace(first.id, second.id)
+        export.write_text(modified)
+        self.assertEqual((await self.send("homekit"))["error"], "hkOwned")
+        self.assertEqual(export.read_text(), modified)
 
     async def test_homekit_reload_status_and_manual_entries(self):
         source = Path(self.directory) / "homekit.yaml"

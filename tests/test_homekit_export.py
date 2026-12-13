@@ -33,8 +33,26 @@ class HomeKitFileTests(unittest.TestCase):
     def save(self, *entities, enabled=True):
         settings = _settings(self.directory)
         return _settings(
-            self.directory, {**settings, "enabled": enabled, "selected": entities}
+            self.directory,
+            {
+                **settings,
+                "enabled": enabled,
+                "selected": entities,
+                "bindings": {
+                    name: f"{index:032x}" for index, name in enumerate(entities, 1)
+                },
+            },
         )
+
+    def test_new_export_requires_registry_ids_for_all_selected_entities(self):
+        current = _settings(self.directory)
+        with self.assertRaisesRegex(ExportError, "hkChanged"):
+            _settings(
+                self.directory,
+                {**current, "enabled": True, "selected": ["button.reset"]},
+            )
+        self.assertFalse(self.export.exists())
+        self.assertNotIn(LINK, self.source.read_text())
 
     def test_round_trip_empty_manual_and_repeated_activation(self):
         original = self.source.read_bytes()

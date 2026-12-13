@@ -98,7 +98,8 @@ export function homekitView(manager) {
     if (!plcs.length) groups.append(element("p", { class: "hint" }, t("noPlcs")));
     body.replaceChildren(form);
     update();
-    manager.tell(status, error || message ? t(error || message) : "", Boolean(error || (message && message !== "saved")));
+    const notices = [data.reselect && "hkReselect", error || message].filter(Boolean);
+    manager.tell(status, notices.map((key) => t(key)).join(" "), notices.some((key) => key !== "saved"));
   }
 
   void load();

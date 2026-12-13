@@ -79,6 +79,7 @@ export const strings = {
     unitHint: "For example, s for seconds", statistics: "Counter statistics", noStatistics: "None",
     total: "Lifetime total", resettable: "Increasing counter with resets",
     min: "Minimum", max: "Maximum",
+    incompatibleType: "is incompatible with the selected type",
     missingCommand: "Enter a command symbol for", save: "Save", saving: "Saving…", saved: "Saved.",
   },
   fi: {
@@ -161,6 +162,7 @@ export const strings = {
     unitHint: "Esim. s sekunneille", statistics: "Laskurin tilastointi", noStatistics: "Ei käytössä",
     total: "Kokonaiskertymä", resettable: "Kasvava laskuri, joka voidaan nollata",
     min: "Minimi", max: "Maksimi",
+    incompatibleType: "ei sovi kenttään, jonka tyyppi on",
     missingCommand: "Anna komentosymboli kentälle", save: "Tallenna", saving: "Tallennetaan…", saved: "Tallennettu.",
   },
 };

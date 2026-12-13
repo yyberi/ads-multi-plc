@@ -21,6 +21,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import frame
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pyads.symbol import AdsSymbol
 
@@ -222,7 +223,7 @@ class SymbolDiscoveryTests(unittest.TestCase):
             {
                 "profile_name": "Light",
                 "on_off_symbol": "GVL.Manual",
-                "brightness_symbol": "GVL.Level",
+                "brightness_symbol": "gvl.level",
                 "on_off_feedback_symbol": "GVL.State",
             }
         )
@@ -1644,14 +1645,12 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(self.entry.options, {})
 
-    async def test_catalog_cache_and_preview_only_use_selected_published_values(self):
-        plc = Mock()
-        plc.get_all_symbols.return_value = [
-            ads_symbol(plc, "GVL.State", "BOOL"),
-            ads_symbol(plc, "GVL.Level", "REAL"),
-        ]
-        plc.read_by_name.side_effect = [True, float("nan")]
+    def setup_catalog(self, *symbols):
         from datetime import timedelta
+
+        frame.async_setup(self.hass)
+        plc = Mock()
+        plc.get_all_symbols.return_value = [ads_symbol(plc, *item) for item in symbols]
 
         coordinator = AdsPlcCoordinator(
             self.hass,
@@ -1663,6 +1662,85 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
             timedelta(seconds=30),
         )
         self.hass.data[DOMAIN][self.entry.entry_id] = {"coordinator": coordinator}
+        return plc
+
+    async def test_loaded_catalog_rejects_mistyped_manual_symbols(self):
+        plc = self.setup_catalog(("MAIN.seconds", "DWORD"), ("MAIN.reset", "BOOL"))
+        await self.send("symbols")
+        current = await self.send("configuration")
+        revision = current["revision"]
+        button = {
+            "kind": "button",
+            "friendly_name": "Reset",
+            "name": " main.Seconds ",
+            "type": "BOOL",
+        }
+        mapping = {"on_off": {"name": "MAIN.on"}, "entities": [button]}
+        for invalid in (
+            mapping,
+            {"on_off": {"name": "MAIN.seconds"}},
+            {"on_off": {"name": "MAIN.on", "feedback": {"name": "MAIN.seconds"}}},
+            {
+                "on_off": {"name": "MAIN.on"},
+                "brightness": {"name": "MAIN.seconds", "type": "INT"},
+            },
+        ):
+            with (
+                self.subTest(mapping=invalid),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping.*DWORD"),
+            ):
+                await self.send(
+                    "save_lights",
+                    revision=revision,
+                    lights=[{"name": "Hall", "mapping": invalid}],
+                )
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_variable.*DWORD"):
+            await self.send(
+                "save_variable",
+                revision=revision,
+                variable={"name": "MAIN.seconds", "type": "BOOL"},
+            )
+        self.assertEqual(self.entry.options, {})
+
+        button["name"] = "MAIN.manualReset"
+        saved = await self.send(
+            "save_lights",
+            revision=revision,
+            lights=[{"name": "Hall", "mapping": mapping}],
+        )
+        self.assertEqual(saved["lights"][0]["entities"], [button])
+        plc.get_all_symbols.assert_called_once()
+
+    async def test_loaded_catalog_checks_resolved_template_paths(self):
+        self.setup_catalog(("MAIN.seconds", "DWORD"))
+        await self.send("symbols")
+        current = await self.send("configuration")
+        template = {"name": "Switch", "mapping": {"on_off": {"name": "seconds"}}}
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping.*DWORD"):
+            await self.send(
+                "save_template",
+                revision=current["revision"],
+                template=template,
+                base="MAIN",
+            )
+        saved = await self.send(
+            "save_template", revision=current["revision"], template=template
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "invalid_mapping.*DWORD"):
+            await self.send(
+                "save_lights",
+                revision=saved["revision"],
+                template="Switch",
+                lights=[
+                    {"name": "Hall", "base": "UNKNOWN"},
+                    {"name": "Porch", "base": "MAIN"},
+                ],
+            )
+        self.assertEqual((await self.send("configuration"))["lights"], [])
+
+    async def test_catalog_cache_and_preview_only_use_selected_published_values(self):
+        plc = self.setup_catalog(("GVL.State", "BOOL"), ("GVL.Level", "REAL"))
+        plc.read_by_name.side_effect = [True, float("nan")]
         first, second = await asyncio.gather(self.send("symbols"), self.send("symbols"))
         self.assertEqual(first, second)
         plc.get_all_symbols.assert_called_once()

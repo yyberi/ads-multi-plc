@@ -216,9 +216,12 @@ lights store their own full ADS paths, so later template edits apply to future
 uses of the template. YAML backups include both saved lights and templates.
 
 The browser uses the ADS symbols and type information published by the PLC.
-When a path is missing from the tree, you can still enter it manually. The
-native options forms also support manual paths and searchable symbol lists
-for PLCs with smaller symbol tables.
+ADS Manager checks typed paths against the loaded symbol table before saving.
+For example, a command button requires a `BOOL` symbol. You can still enter
+paths missing from the table manually. Templates are checked against the sample
+structure, if supplied, and again for each light you create. The native options
+forms also support manual paths and searchable symbol lists for PLCs with
+smaller symbol tables.
 
 ## Optional HomeKit export
 

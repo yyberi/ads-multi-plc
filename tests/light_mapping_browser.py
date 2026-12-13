@@ -163,6 +163,27 @@ class LightMappingTests(unittest.TestCase):
             dialog.locator("input[type=search]").fill("MAIN")
             self.assertTrue(dialog.get_by_title(invalid, exact=True).is_disabled())
             dialog.get_by_title(symbol, exact=True).click()
+        # A manual path must obey the same rules as the picker, even after
+        # type inference or a later change of the type selector.
+        sensor, command = page.locator(".light-extra .signal input").all()
+        submit = page.locator('button[type="submit"]')
+        sensor.fill("MAIN.manualCount")
+        command.fill(" main.Seconds ")
+        submit.click()
+        self.assertIsNone(page.evaluate("window.saved"))
+        self.assertIn("DWORD", page.evaluate("panel.status.textContent"))
+        command.fill("MAIN.manualReset")
+        submit.click()
+        self.assertEqual(
+            page.evaluate("window.saved.mapping.entities[1].name"), "MAIN.manualReset"
+        )
+        page.evaluate("window.saved = null")
+        sensor.fill("MAIN.seconds")
+        page.locator(".light-extra .signal select").first.select_option("INT")
+        submit.click()
+        self.assertIsNone(page.evaluate("window.saved"))
+        page.locator(".light-extra .signal select").first.select_option("DWORD")
+        command.fill("MAIN.reset")
         page.get_by_label("Yksikkö").fill("s")
         page.get_by_label("Laskurin tilastointi").select_option("total_increasing")
         page.locator('button[type="submit"]').click()
@@ -184,6 +205,39 @@ class LightMappingTests(unittest.TestCase):
         changed = page.evaluate("window.saved.mapping")
         self.assertEqual(set(changed), {"on_off", "entities"})
         self.assertEqual(changed["entities"], saved["entities"][1:])
+
+    def test_template_type_check_uses_current_sample_path_at_save(self):
+        page = self.page
+        page.set_default_timeout(3000)
+        page.evaluate(
+            """() => {
+                const panel = document.createElement("ads-multi-symbol-browser");
+                panel.status = document.createElement("p");
+                panel.editor = {mode: "template", mapping: {}, name: "Test", base: ""};
+                panel.catalogs.set(panel.entryId, {symbols: [
+                    {name: "MAIN.level", type: "T_LEVEL", supported_type: "BYTE"},
+                    {name: "OTHER.level", type: "UINT", supported_type: null}
+                ]});
+                window.saved = null;
+                panel.mutate = (_, data) => { window.saved = structuredClone(data); };
+                document.body.replaceChildren(panel.status, panel.renderEditor());
+            }"""
+        )
+        page.locator(".mapping-role .signal input").first.fill("level")
+        sample = page.get_by_label("Sample structure path", exact=True)
+        for base, kind in (("MAIN", "BYTE"), ("OTHER", "UINT")):
+            sample.fill(base)
+            page.locator('button[type="submit"]').click()
+            self.assertIsNone(page.evaluate("window.saved"))
+            self.assertIn(
+                f"{base}.level ({kind})",
+                page.locator("p[data-error=true]").inner_text(),
+            )
+        sample.fill("UNKNOWN")
+        page.locator('button[type="submit"]').click()
+        saved = page.evaluate("window.saved")
+        self.assertEqual(saved["base"], "UNKNOWN")
+        self.assertEqual(saved["template"]["mapping"]["on_off"]["name"], "level")
 
     def test_template_example_protects_unsaved_mapping(self):
         page = self.page

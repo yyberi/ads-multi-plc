@@ -957,6 +957,32 @@ class AdsMultiManager extends HTMLElement {
     return section;
   }
 
+  knownSymbol(name, base = "") {
+    const catalog = this.catalogs.get(this.entryId);
+    if (!catalog || !name?.trim()) return undefined;
+    catalog.byName ??= new Map(catalog.symbols.map((symbol) => [symbol.name.toLowerCase(), symbol]));
+    const path = base ? fullPath(base, name.trim()) : name.trim();
+    return catalog.byName.get(path.toLowerCase());
+  }
+
+  validateSignalType(signal, base = "") {
+    const symbol = this.knownSymbol(signal.name, base);
+    if (symbol && symbol.supported_type !== signal.type) {
+      const actual = symbol.supported_type || symbol.type;
+      throw new Error(`${symbol.name} (${actual}) ${this.t("incompatibleType")} ${signal.type}.`);
+    }
+  }
+
+  validateMappingTypes(mapping, base = "") {
+    for (const role of ROLES) {
+      const point = mapping[role];
+      if (!point) continue;
+      this.validateSignalType(point, base);
+      if (point.feedback) this.validateSignalType(point.feedback, base);
+    }
+    for (const entity of mapping.entities || []) this.validateSignalType(entity, base);
+  }
+
   signalField(signal, key, kinds, relative) {
     const type = select(signal.type, kinds.map((kind) => [kind, kind]),
       (kind) => { signal.type = kind; }, this.t(key) + " " + this.t("type"));
@@ -964,8 +990,7 @@ class AdsMultiManager extends HTMLElement {
     const setType = (symbol) => { signal.type = symbol.supported_type; type.value = signal.type; };
     const input = text(signal.name, (name) => {
       signal.name = name;
-      const path = relative && this.editor.base ? fullPath(this.editor.base.trim(), name) : name;
-      const symbol = this.catalogs.get(this.entryId)?.symbols.find((item) => item.name === path);
+      const symbol = this.knownSymbol(name, relative ? this.editor.base.trim() : "");
       if (accepts(symbol)) setType(symbol);
     }, { required: key !== "feedback", placeholder: this.t(key === "feedback" ? "sameAsCommand" : "path") });
     const picker = this.withPicker(this.t(key), input, {
@@ -1039,6 +1064,9 @@ class AdsMultiManager extends HTMLElement {
     }
     if (mapping.entities?.length) result.entities = mapping.entities;
     else if (override) result.entities = null;
+    // Templates without a sample path are checked when applied to a structure.
+    if (this.editor.mode !== "template") this.validateMappingTypes(result);
+    else if (this.editor.base.trim()) this.validateMappingTypes(result, this.editor.base.trim());
     return result;
   }
 
@@ -1067,16 +1095,22 @@ class AdsMultiManager extends HTMLElement {
     const editor = this.editor;
     try {
       if (editor.mode === "variable") {
+        this.validateSignalType(editor.variable);
         void this.mutate("save_variable", { original_name: editor.original, variable: editor.variable });
       } else if (editor.mode === "template") {
         void this.mutate("save_template", {
-          original_name: editor.original, template: { name: editor.name, mapping: this.cleanMapping(editor.mapping) },
+          original_name: editor.original, base: editor.base.trim(),
+          template: { name: editor.name, mapping: this.cleanMapping(editor.mapping) },
         });
       } else if (editor.mode === "batch") {
-        if (!editor.template) throw new Error(this.t("selectTemplate"));
-        const lights = editor.items.map((item) => ({
-          name: item.name, base: item.path, ...(item.override ? { mapping: this.cleanMapping(item.override, true) } : {}),
-        }));
+        const template = this.template(editor.template);
+        if (!template) throw new Error(this.t("selectTemplate"));
+        const lights = editor.items.map((item) => {
+          const light = { name: item.name, base: item.path };
+          if (item.override) light.mapping = this.cleanMapping(item.override, true);
+          else this.validateMappingTypes(template.mapping, item.path);
+          return light;
+        });
         void this.mutate("save_lights", { template: editor.template, lights });
       } else {
         void this.mutate("save_lights", { lights: [{ name: editor.name, id: editor.id, mapping: this.cleanMapping(editor.mapping) }] });

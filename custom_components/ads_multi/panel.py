@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .coordinator import AdsPlcCoordinator
+    from .symbols import SymbolCatalog
 
 _PANEL_PATH = "ads-multi-symbol-browser"
 _STATIC_PATH = "/ads_multi/frontend"
@@ -138,6 +139,12 @@ def _coordinator(hass: HomeAssistant, entry_id: str) -> AdsPlcCoordinator:
         msg = "The PLC connection is unavailable."
         raise HomeAssistantError(msg)
     return runtime["coordinator"]
+
+
+def _cached_catalog(hass: HomeAssistant, entry: ConfigEntry) -> SymbolCatalog | None:
+    """Validate discovered symbols while allowing manual setup offline."""
+    runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    return runtime["coordinator"].cached_symbol_catalog if runtime else None
 
 
 def _get_configuration(entry: ConfigEntry) -> dict[str, Any]:
@@ -443,6 +450,7 @@ async def _save_lights(
         profiles, saved = apply_light_profiles(
             current, updates, configuration["variables"]
         )
+        validate_symbol_types(saved, catalog=_cached_catalog(hass, entry))
     except KeyError:
         connection.send_error(
             msg["id"], "invalid_mapping", "Select a saved light template."
@@ -465,6 +473,7 @@ async def _save_lights(
         **_ENTRY,
         vol.Required("revision"): str,
         vol.Optional("original_name"): str,
+        vol.Optional("base"): str,
         vol.Required("template"): dict,
     }
 )
@@ -481,6 +490,9 @@ async def _save_template(
         if (original := msg.get("original_name")) is not None:
             del templates[original]
         template = validate_light_template(msg["template"])
+        if base := msg.get("base", "").strip():
+            sample = resolve_light_mapping(template[LIGHT_MAPPING], base)
+            validate_symbol_types([sample], catalog=_cached_catalog(hass, entry))
         if template[PROFILE_KEY_NAME] in templates:
             connection.send_error(
                 msg["id"],
@@ -543,6 +555,7 @@ async def _save_variable(
         raise HomeAssistantError(error)
     try:
         [variable] = validate_variables([{**(previous or {}), **draft}])
+        validate_symbol_types([], [variable], catalog=_cached_catalog(hass, entry))
         rows = (
             [variable if item is previous else item for item in variables]
             if previous

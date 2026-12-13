@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 
@@ -24,6 +24,10 @@ from .const import (
     PROFILE_TYPE_LIGHT,
 )
 from .entity_profiles import available_light_profile_id, get_profiles_by_type
+from .symbols import index_symbols
+
+if TYPE_CHECKING:
+    from .symbols import SymbolCatalog
 
 LIGHT_POINT_KEYS = (
     LIGHT_KEY_ON_OFF,
@@ -117,9 +121,12 @@ class SymbolTypeConflictError(ValueError):
 
 
 def validate_symbol_types(
-    profiles: list[dict[str, Any]], variables: list[dict[str, Any]] | None = None
+    profiles: list[dict[str, Any]],
+    variables: list[dict[str, Any]] | None = None,
+    *,
+    catalog: SymbolCatalog | None = None,
 ) -> None:
-    """Require one ADS type per symbol because the coordinator stores data by name."""
+    """Require a single ADS type consistent with any known PLC declaration."""
     signals = list(variables or [])
     for profile in profiles:
         for key in LIGHT_POINT_KEYS:
@@ -129,11 +136,18 @@ def validate_symbol_types(
                     signals.append(feedback)
         signals.extend(profile.get(LIGHT_ENTITIES, []))
 
+    known = index_symbols(catalog.symbols) if catalog else {}
     types: dict[str, str] = {}
     for signal in signals:
         name = signal["name"]
         kind = signal["type"].upper()
-        existing = types.setdefault(name.casefold(), kind)
+        key = name.casefold()
+        symbol = known.get(key)
+        if symbol is not None and symbol.supported_type != kind:
+            actual = symbol.supported_type or symbol.type
+            msg = f"{symbol.name} ({actual}) is incompatible with {kind}."
+            raise SymbolTypeConflictError(msg)
+        existing = types.setdefault(key, kind)
         if existing != kind:
             msg = f"Conflicting PLC types for {name}: {existing} and {kind}."
             raise SymbolTypeConflictError(msg)

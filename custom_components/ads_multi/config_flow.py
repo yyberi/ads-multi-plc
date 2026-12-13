@@ -82,6 +82,7 @@ from .light_profiles import (
     validate_symbol_types,
 )
 from .route_settings import route_settings, update_route_settings
+from .symbols import index_symbols
 from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
 if TYPE_CHECKING:
@@ -421,7 +422,11 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             user_input = dict(user_input)
             self._apply_catalog_type(
-                user_input, symbols, ("name", "type"), VARIABLE_TYPES, errors
+                user_input,
+                index_symbols(symbols),
+                ("name", "type"),
+                VARIABLE_TYPES,
+                errors,
             )
             existing_names = {v["name"] for v in self._variables}
             if user_input["name"] in existing_names:
@@ -730,7 +735,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         path = values.get(path_key, "").strip()
         if path_key in values:
             values[path_key] = path
-        if (symbol := symbols.get(path)) is not None:
+        if symbol := symbols.get(path) or symbols.get(path.casefold()):
             if symbol.supported_type in allowed_types:
                 values[type_key] = symbol.supported_type
             else:
@@ -744,6 +749,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         errors: dict[str, str],
     ) -> dict[str, Any]:
         values = dict(values)
+        symbols = index_symbols(symbols)
         for key in LIGHT_POINT_KEYS:
             types = ("BOOL",) if key == LIGHT_KEY_ON_OFF else tuple(LIGHT_NUMERIC_TYPES)
             for field in (key, f"{key}_feedback"):
@@ -758,7 +764,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                     errors[LIGHT_ENTITIES] = "invalid_light_entities"
                     return values
                 entity = dict(item)
-                if symbol := symbols.get(str(entity.get("name", "")).strip()):
+                path = str(entity.get("name", "")).strip()
+                if symbol := symbols.get(path.casefold()):
                     entity["type"] = symbol.supported_type
                 if entity.get("kind") == "button":
                     for field in ("async_read", "unit", "state_class"):

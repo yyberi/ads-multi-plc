@@ -49,6 +49,11 @@ class PlcSymbol:
         return declared if declared in ADS_TYPES else None
 
 
+def index_symbols(symbols: dict[str, PlcSymbol]) -> dict[str, PlcSymbol]:
+    """Match manually entered PLC paths independently of letter case."""
+    return {symbol.name.casefold(): symbol for symbol in symbols.values()}
+
+
 @dataclass(frozen=True, slots=True)
 class SymbolCatalog:
     """Symbols from an ADS endpoint and the result of type expansion."""

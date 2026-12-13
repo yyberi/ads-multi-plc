@@ -383,10 +383,16 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
             )
 
     @property
+    def cached_symbol_catalog(self) -> SymbolCatalog | None:
+        """Return the last discovery result without requiring a PLC connection."""
+        cached = self._symbol_cache
+        return cached[1] if cached is not None else None
+
+    @property
     def cached_symbol_count(self) -> int | None:
         """Return the size of the most recently discovered symbol catalog."""
-        cached = self._symbol_cache
-        return len(cached[1].symbols) if cached is not None else None
+        catalog = self.cached_symbol_catalog
+        return len(catalog.symbols) if catalog is not None else None
 
     def _get_symbol_catalog(self, refresh_requested: float | None) -> SymbolCatalog:
         with self._plc_lock:

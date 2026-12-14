@@ -66,12 +66,14 @@ from .const import (
     SERVICE_IMPORT_SETTINGS,
 )
 from .entity_profiles import (
+    ClimateSymbolConflictError,
     SymbolTypeConflictError,
     apply_profiles,
     available_profile_id,
     ensure_profile_ids,
     get_profiles_by_type,
     profile_name_key,
+    validate_climate_commands,
     validate_symbol_types,
 )
 from .helpers import (
@@ -217,6 +219,12 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not ams_net_id or not plc_name or not ip_address:
             return self.async_abort(reason="invalid_import")
 
+        profiles = ensure_profile_ids(user_input.get(CONF_DEVICE_PROFILES, []))
+        try:
+            validate_climate_commands(profiles)
+        except ClimateSymbolConflictError:
+            return self.async_abort(reason="invalid_import")
+
         await self.async_set_unique_id(ams_net_id)
         self._abort_if_unique_id_configured()
 
@@ -229,9 +237,7 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_IP_ADDRESS: ip_address,
             CONF_IP_PORT: int(user_input.get(CONF_IP_PORT, DEFAULT_PORT)),
             CONF_VARIABLES: normalize_variables(user_input.get(CONF_VARIABLES, [])),
-            CONF_DEVICE_PROFILES: ensure_profile_ids(
-                user_input.get(CONF_DEVICE_PROFILES, [])
-            ),
+            CONF_DEVICE_PROFILES: profiles,
             CONF_CLIMATE_TEMPLATES: user_input.get(CONF_CLIMATE_TEMPLATES, []),
             CONF_LIGHT_TEMPLATES: user_input.get(CONF_LIGHT_TEMPLATES, []),
             CONF_ENABLE_ROUTE: bool(user_input.get(CONF_ENABLE_ROUTE, False)),
@@ -597,6 +603,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                 )
                 symbols = await self._async_form_symbols()
                 validate_symbol_types(saved, catalog=SymbolCatalog(symbols))
+            except ClimateSymbolConflictError:
+                errors["mapping"] = "climate_symbol_conflict"
             except SymbolTypeConflictError:
                 errors["mapping"] = "symbol_type_conflict"
             except (ValueError, TypeError, OverflowError, vol.Invalid):

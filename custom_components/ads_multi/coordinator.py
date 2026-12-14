@@ -18,7 +18,11 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .ads_connection import ads_type, validate_ads_write
 from .const import CONF_ASYNC_READ
-from .entity_profiles import collect_profile_points, light_extras
+from .entity_profiles import (
+    climate_read_only_symbols,
+    collect_profile_points,
+    light_extras,
+)
 from .symbols import MAX_PREVIEW_SYMBOLS, SymbolCatalog, read_symbol_catalog
 
 if TYPE_CHECKING:
@@ -66,6 +70,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         self.ams_net_id = ams_net_id
         self.variables = variables
         self.device_profiles = device_profiles
+        self.climate_read_only = climate_read_only_symbols(device_profiles)
         self.read_points = self._build_read_points(variables, device_profiles)
         self._configured_poll_points, self._configured_async_read_points = (
             self._split_read_points(self.read_points)

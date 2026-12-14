@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 from math import isfinite
 from typing import Any
 
@@ -50,11 +51,18 @@ _FIELDS = {
 CLIMATE_KEYS = tuple(str(key) for key in _FIELDS)
 
 
+def setpoint_grid(target: dict[str, Any]) -> tuple[Fraction, Fraction, int]:
+    """Return the minimum, increment and last index using the configured decimals."""
+    low = Fraction(str(target["min"]))
+    step = Fraction(str(target["step"]))
+    return low, step, (Fraction(str(target["max"])) - low) // step
+
+
 def _validate_target(target: dict[str, Any]) -> None:
     step = target.setdefault("step", 1.0 if target["type"] in INTEGER_BOUNDS else 0.5)
     low, high = target["min"], target["max"]
     validate_numeric_range(target["type"], low, high)
-    if not isfinite(step) or not 0 < step <= high - low:
+    if not isfinite(step) or step <= 0 or setpoint_grid(target)[2] < 1:
         msg = "Set a positive temperature step within the configured range."
         raise ValueError(msg)
     if target["type"] in INTEGER_BOUNDS and not all(

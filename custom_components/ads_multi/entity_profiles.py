@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from .symbols import SymbolCatalog
 
+_ROOM_COMMANDS = ("target", "mode", "preset")
 RELATIVE_PATH = re.compile(
     r"(?:[^.\[\]/\s]+|\[-?\d+(?:,-?\d+)*\])(?:\.[^.\[\]/\s]+|\[-?\d+(?:,-?\d+)*\])*"
 )
@@ -143,6 +144,40 @@ class SymbolTypeConflictError(ValueError):
     """A PLC symbol has incompatible ADS types within one controller."""
 
 
+class ClimateSymbolConflictError(ValueError):
+    """A room command would write to a measurement or feedback symbol."""
+
+
+def climate_read_only_symbols(profiles: list[dict[str, Any]]) -> set[str]:
+    """Collect measurements and separate feedback symbols for one PLC."""
+    symbols = set()
+    for room in get_profiles_by_type(profiles, PROFILE_TYPE_CLIMATE):
+        for role, point in room.items():
+            if not isinstance(point, dict):
+                continue
+            name = point["name"].casefold()
+            if role not in _ROOM_COMMANDS:
+                symbols.add(name)
+            elif feedback := point.get("feedback"):
+                feedback_name = feedback["name"].casefold()
+                if feedback_name != name:
+                    symbols.add(feedback_name)
+    return symbols
+
+
+def validate_climate_commands(profiles: list[dict[str, Any]]) -> None:
+    """Check all rooms together after resolving templates and replacing edits."""
+    read_only = climate_read_only_symbols(profiles)
+    for room in get_profiles_by_type(profiles, PROFILE_TYPE_CLIMATE):
+        for role in _ROOM_COMMANDS:
+            if role in room and room[role]["name"].casefold() in read_only:
+                msg = (
+                    f"{room['name']}: {role} cannot write to measurement or "
+                    f"feedback symbol {room[role]['name']}."
+                )
+                raise ClimateSymbolConflictError(msg)
+
+
 def validate_symbol_types(
     profiles: list[dict[str, Any]],
     variables: list[dict[str, Any]] | None = None,
@@ -251,5 +286,7 @@ def apply_profiles(
     result.extend(
         profile for profile in accepted if profile[PROFILE_KEY_ID] not in edited
     )
+    if kind == PROFILE_TYPE_CLIMATE:
+        validate_climate_commands(result)
     validate_symbol_types(result, variables)
     return result, accepted

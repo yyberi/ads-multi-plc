@@ -426,8 +426,10 @@ other sensor continues to update independently.
 Map a writable **Setpoint** in °C. Enter the PLC's limits and increment. The
 defaults are 5–35 °C with a 0.5 °C step for floating point commands and 1 °C for
 integers. Use whole-degree limits and steps for integer commands. Valid setpoints
-start at the minimum and increase by whole steps up to the maximum. A request
-between steps is rejected before either the setpoint or mode is written.
+start at the minimum and increase by whole steps. Home Assistant shows the
+highest reachable setpoint. For example, 15.1–27 °C in steps of 0.2 °C ends at
+26.9 °C. Requests between steps are rejected before either the setpoint or mode
+is written. Small floating-point errors are normalized to the exact step.
 
 The PLC owns the control loop, sensor selection for regulation, and floor limits.
 Changing the displayed temperature source only changes what Home Assistant shows.
@@ -443,6 +445,10 @@ Changing the displayed temperature source only changes what Home Assistant shows
 - For the setpoint, mode and preset, leave feedback empty to read the command
   symbol. With separate feedback the thermostat waits for the PLC's actual value.
   An unmapped code appears as unknown. Saving a configuration sends no commands.
+- Rooms on the same PLC can share measurements. Keep setpoint, mode and preset
+  commands separate from all room measurements and dedicated feedback symbols.
+  If a previously saved mapping conflicts, correct it in ADS Manager before
+  sending commands to that symbol.
 
 For repeated function blocks, create a **Thermostat template** under **Templates**
 using relative paths such as `rWall` and `rTarget`. Under **Entities → Multiple rooms**,

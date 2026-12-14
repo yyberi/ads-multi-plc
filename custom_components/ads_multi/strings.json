@@ -229,6 +229,7 @@
       "password_without_username": "Salasana vaatii käyttäjänimen.",
       "replace_or_clear_password": "Anna uusi salasana tai valitse tallennetun salasanan poistaminen.",
       "invalid_climate": "Tarkista huoneen nimi, anturit, asetusarvon rajat ja käyttötilojen koodit.",
+      "climate_symbol_conflict": "Huoneen komento käyttää samalla PLC:llä mittaukseen tai palautetietoon varattua symbolia. Valitse komennolle eri symboli.",
       "light_exists": "Samanniminen valo on jo olemassa.",
       "symbol_type_conflict": "Samalle PLC-symbolille on määritetty eri tietotyyppejä. Käytä samaa tyyppiä kaikissa viittauksissa.",
       "invalid_rgb": "Valitse RGB-kanaville kolme eri komentosymbolia, joita valon muut ohjaukset eivät käytä.",

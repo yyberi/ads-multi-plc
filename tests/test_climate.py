@@ -5,7 +5,7 @@ from unittest.mock import call
 
 import pyads
 import yaml
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry
 
 # HA 2026.9 installs its validation backend on import.
@@ -142,15 +142,123 @@ class ClimateTests(AdsDeviceTestCase):
                 blocking=True,
             )
 
+        state = self.hass.states.get("climate.office")
+        self.assertEqual(state.attributes["max_temp"], 26.9)
         for value in (20.0, 20.31, 27):
             with self.subTest(value=value), self.assertRaises(ServiceValidationError):
                 await set_temperature(value)
         self.plc.write_by_name.assert_not_called()
-        for value in (15.1, 20.3, 20.1 + 3 * 0.2, 26.9):
+        for value, expected in (
+            (15.1, 15.1),
+            (20.3, 20.3),
+            (20.1 + 3 * 0.2, 20.7),
+            (26.9, 26.9),
+        ):
             await set_temperature(value)
             self.plc.write_by_name.assert_called_with(
-                "target", value, pyads.PLCTYPE_REAL
+                "target", expected, pyads.PLCTYPE_REAL
             )
+
+    async def test_temperature_service_normalizes_both_step_boundaries(self):
+        self.samples.update(wall=20, target=20)
+        await self.setup_light(
+            other_profiles=[
+                room(
+                    wall={"name": "wall"},
+                    target={"name": "target", "min": 16, "max": 24.2, "step": 0.2},
+                ),
+                room(
+                    "Hall",
+                    wall={"name": "wall"},
+                    target={"name": "target", "min": 16, "max": 16.2, "step": 0.2},
+                ),
+            ]
+        )
+        state = self.hass.states.get("climate.office")
+        self.assertEqual(state.attributes["min_temp"], 16)
+        self.assertEqual(state.attributes["max_temp"], 24.2)
+        self.assertEqual(
+            self.hass.states.get("climate.hall").attributes["max_temp"], 16.2
+        )
+
+        async def send(value):
+            await self.hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {"entity_id": "climate.office", "temperature": value},
+                blocking=True,
+            )
+
+        for invalid in (15.999, 24.201, 24.4):
+            with self.assertRaises(ServiceValidationError):
+                await send(invalid)
+        self.plc.write_by_name.assert_not_called()
+        await send(16 + 41 * 0.2)
+        await send(24.2 - 41 * 0.2)
+        self.assertEqual(
+            self.plc.write_by_name.call_args_list,
+            [
+                call("target", 24.2, pyads.PLCTYPE_REAL),
+                call("target", 16.0, pyads.PLCTYPE_REAL),
+            ],
+        )
+
+    async def test_yaml_rejects_cross_room_commands_before_applying(self):
+        entry = await self.setup_light()
+        root = Path(self.hass.config.config_dir)
+        document = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        original = entry.options
+        sensor = room("Hall", wall={"name": "GVL.RoomTemp"})
+        control = room("Bath", floor={"name": "floor"}, target={"name": "gvl.roomtemp"})
+        source = root / "conflict.yaml"
+        for pair in ([sensor, control], [control, sensor]):
+            document["entries"][0]["device_profiles"] = pair
+            source.write_text(yaml.safe_dump(document))
+            with self.assertRaisesRegex(HomeAssistantError, "gvl.roomtemp"):
+                await async_import_settings_from_yaml(self.hass, str(source))
+            self.assertIs(entry.options, original)
+        aborted = await self.hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": "import"},
+            data={
+                **entry.data,
+                "ams_net_id": "192.0.2.2.1.1",
+                "device_profiles": [control, sensor],
+            },
+        )
+        self.assertEqual(aborted["reason"], "invalid_import")
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_existing_conflict_blocks_combined_write_before_setpoint(self):
+        self.samples.update(wall=21, target=20, mode=1, feedback=1)
+        await self.setup_light(
+            other_profiles=[
+                room(
+                    "Hall",
+                    wall={"name": "wall"},
+                    preset={
+                        "name": "preset",
+                        "values": {"Home": 1},
+                        "feedback": {"name": "feedback"},
+                    },
+                ),
+                room(
+                    wall={"name": "wall"},
+                    mode={
+                        "name": "feedback",
+                        "values": {"heat": 1, "cool": 2},
+                    },
+                ),
+            ]
+        )
+        with self.assertRaises(ServiceValidationError):
+            await self.hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {"entity_id": "climate.office", "temperature": 22, "hvac_mode": "cool"},
+                blocking=True,
+            )
+        self.plc.write_by_name.assert_not_called()
 
     async def test_commands_use_separate_feedback_and_validate_before_writing(self):
         self.samples.update(
@@ -360,6 +468,15 @@ class ClimateTests(AdsDeviceTestCase):
             },
         )
         self.assertEqual(result["data"]["device_profiles"][1]["primary"], "floor")
+        form = await open_room("-")
+        invalid = await options.async_configure(
+            form["flow_id"],
+            {
+                "name": "Bath",
+                "mapping": {"target": {"name": "FLOOR"}, "wall": {"name": "wall"}},
+            },
+        )
+        self.assertEqual(invalid["errors"]["mapping"], "climate_symbol_conflict")
         form = await open_room("office")
         result = await options.async_configure(form["flow_id"], {"remove": True})
         self.assertEqual(

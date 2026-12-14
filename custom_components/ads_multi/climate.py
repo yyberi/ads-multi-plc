@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from asyncio import Lock
-from math import isclose, isfinite
+from fractions import Fraction
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.climate import (
@@ -17,7 +18,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .ads_connection import validate_ads_write
-from .climate_profiles import reading
+from .climate_profiles import reading, setpoint_grid
 from .const import DOMAIN, PROFILE_TYPE_CLIMATE
 from .entity_profiles import get_profiles_by_type
 from .helpers import entity_unique_id
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
     from .coordinator import AdsPlcCoordinator
+
+_STEP_TOLERANCE = 1e-6
 
 
 async def async_setup_entry(
@@ -59,8 +62,13 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
             entry_id, room["id"], PROFILE_TYPE_CLIMATE
         )
         target = room["target"]
-        self._attr_min_temp = target["min"]
-        self._attr_max_temp = target["max"]
+        self._minimum, self._step, self._last_step = setpoint_grid(target)
+        maximum = float(self._minimum + self._last_step * self._step)
+        # HA checks these bounds before calling async_set_temperature and rounds
+        # them for display. Allow the same tiny roundoff as the step check.
+        margin = target["step"] * _STEP_TOLERANCE
+        self._attr_min_temp = target["min"] - margin
+        self._attr_max_temp = maximum + margin
         self._attr_target_temperature_step = target["step"]
         self._attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
         self._attr_hvac_modes = (
@@ -158,45 +166,61 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
             raise ServiceValidationError(msg)
         return values[choice]
 
-    async def _write(self, role: str, value: float) -> None:
-        point = self._room[role]
-        await self.coordinator.async_write_variable(point["name"], point["type"], value)
+    async def _write(self, **commands: float) -> None:
+        """Check even previously saved mappings before writing any command."""
+        for role in commands:
+            name = self._room[role]["name"]
+            if name.casefold() in self.coordinator.climate_read_only:
+                msg = f"Cannot write to measurement or feedback symbol {name}."
+                raise ServiceValidationError(msg)
+        async with self._command_lock:
+            for role, value in commands.items():
+                point = self._room[role]
+                await self.coordinator.async_write_variable(
+                    point["name"], point["type"], value
+                )
 
-    async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Validate both parts of a combined request before writing either one."""
+    def _setpoint(self, value: float | None) -> float:
+        """Normalize roundoff to a valid step before ADS type validation."""
         target = self._room["target"]
-        value = kwargs.get(ATTR_TEMPERATURE)
-        if value is None or not target["min"] <= value <= target["max"]:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not isfinite(value)
+        ):
+            msg = "Expected a finite temperature."
+            raise ServiceValidationError(msg)
+        steps = (Fraction(str(value)) - self._minimum) / self._step
+        index = round(steps)
+        if not 0 <= index <= self._last_step:
             msg = "Temperature outside the configured setpoint range."
             raise ServiceValidationError(msg)
-        value = validate_ads_write(target["type"], value)
-        steps = (value - target["min"]) / target["step"]
-        # Express tolerance in steps so it cannot grow with the number of steps.
-        if not isfinite(steps) or not isclose(
-            steps, round(steps), rel_tol=0, abs_tol=1e-6
-        ):
+        if abs(steps - index) > _STEP_TOLERANCE:
             msg = (
                 f"Temperature must follow increments of {target['step']} °C "
                 f"starting at {target['min']} °C."
             )
             raise ServiceValidationError(msg)
+        normalized = float(self._minimum + index * self._step)
+        return validate_ads_write(target["type"], normalized)
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        """Validate both parts of a combined request before writing either one."""
+        commands = {"target": self._setpoint(kwargs.get(ATTR_TEMPERATURE))}
         mode = kwargs.get("hvac_mode")
         if mode is not None and mode not in self._attr_hvac_modes:
             msg = f"Unsupported mode: {mode}"
             raise ServiceValidationError(msg)
-        async with self._command_lock:
-            await self._write("target", value)
-            if mode is not None and "mode" in self._room:
-                await self._write("mode", self._code("mode", mode))
+        if mode is not None and "mode" in self._room:
+            commands["mode"] = self._code("mode", mode)
+        await self._write(**commands)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Send a mapped mode request."""
         if "mode" not in self._room and hvac_mode == self.hvac_mode:
             return
-        async with self._command_lock:
-            await self._write("mode", self._code("mode", hvac_mode))
+        await self._write(mode=self._code("mode", hvac_mode))
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Send a mapped preset request."""
-        async with self._command_lock:
-            await self._write("preset", self._code("preset", preset_mode))
+        await self._write(preset=self._code("preset", preset_mode))

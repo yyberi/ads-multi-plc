@@ -1304,6 +1304,49 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["templates"], [])
         self.assertEqual(updated["lights"], configuration["lights"])
 
+    async def test_room_commands_cannot_overwrite_shared_readings(self):
+        original = await self.send("configuration")
+        rooms = [
+            {
+                "name": name,
+                "mapping": {
+                    "wall": {"name": "GVL.Shared"},
+                    "target": {"name": f"GVL.{name}.set"},
+                },
+            }
+            for name in ("Hall", "Office")
+        ]
+        revision = original["revision"]
+        with self.assertRaisesRegex(HomeAssistantError, "GVL.Shared"):
+            await self.send(
+                "save_climates",
+                revision=revision,
+                climates=[
+                    rooms[0],
+                    {
+                        "name": "Bath",
+                        "mapping": {
+                            "floor": {"name": "floor"},
+                            "target": {"name": "GVL.Shared"},
+                        },
+                    },
+                ],
+            )
+        saved = await self.send("save_climates", revision=revision, climates=rooms)
+        self.assertEqual(saved["saved"], 2)
+        before = self.entry.options
+        edited = {
+            "id": saved["climates"][1]["id"],
+            "name": "Office",
+            "mapping": {
+                "wall": {"name": "GVL.Other"},
+                "target": {"name": "gvl.shared"},
+            },
+        }
+        with self.assertRaisesRegex(HomeAssistantError, "gvl.shared"):
+            await self.send("save_climates", revision=saved["revision"], climates=[edited])
+        self.assertIs(self.entry.options, before)
+
     async def test_room_templates_batch_edit_and_yaml(self):
         original = await self.send("configuration")
         saved = await self.send(

@@ -13,6 +13,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
   - `binary_sensor`
   - `switch`
   - `number`
+- Room thermostats with wall and floor sensors, heating, cooling and presets
 - Light profiles with optional brightness, color temperature, RGB, sensors and command buttons
 - Optional automatic ADS route setup during onboarding
 - Hybrid read model:
@@ -178,7 +179,7 @@ on the **Controllers** tab with that PLC highlighted. The header shows the
 integration name and version. Home Assistant can offer the native options form
 when a configuration entry is unavailable.
 
-### 3) Manage PLCs, entities, and light templates
+### 3) Manage PLCs, entities, and templates
 
 In **Controllers**, use **Add PLC** to enter the connection and route settings
 in the Manager. It runs the same Home Assistant connection test as the initial setup.
@@ -198,7 +199,7 @@ For a BOOL symbol, **Use path** opens a new light with the on/off command filled
 2. In **Entities → Multiple lights**, choose the template and add the array or individual
    light paths from the tree. Give each light a name and override any mapping
    that differs before choosing **Create lights**.
-3. Use **Add entity** to create a light or a standalone PLC variable. Use **Browse**
+3. Use **Add entity** to create a light, a room thermostat or a standalone PLC variable. Use **Browse**
    beside a symbol field to search the same tree as in **Symbol browser**.
    Expand function blocks and arrays, then click anywhere on a compatible symbol
    row to fill the field. Incompatible symbols are dimmed.
@@ -384,7 +385,12 @@ entries:
     sender_ams: "192.168.1.10.1.1"
 ```
 
-Note: keep light profile `id` stable. You can change `name`, but if you change `id`, Home Assistant treats it as a new light entity.
+Keep each light or thermostat profile's `id` stable across renames and reordering.
+When restoring YAML, explicit IDs take priority over IDs generated from names.
+Omit `id` on new profiles to have one assigned. Within one PLC and profile type,
+two explicit IDs that normalize to the same value (for example `Hall-1` and
+`hall_1`) stop the restore before any changes are made. A light and a thermostat
+can share an ID.
 
 ## Variable Configuration
 
@@ -412,6 +418,173 @@ Variable fields:
   - writable numeric types -> `number`
 - `async_read` (optional):
   - enables ADS notification-based updates for that variable
+
+## Room thermostats
+
+In **Entities → Add entity → Room thermostat**, name the room and choose a wall
+sensor, a floor sensor or both. Each temperature gets its own Home Assistant
+sensor with measurement statistics. With both sensors present, choose which
+temperature the thermostat displays. The wall sensor is the default. If the
+selected reading is lost, the thermostat reports an unknown temperature and the
+other sensor continues to update independently.
+
+Map a writable **Setpoint** in °C. Enter the PLC's limits and increment. The
+defaults are 5–35 °C with a 0.5 °C step for floating point commands and 1 °C for
+integers. Use whole-degree limits and steps for integer commands. Valid setpoints
+start at the minimum and increase by whole steps. Home Assistant shows the
+highest reachable setpoint. For example, 15.1–27 °C in steps of 0.2 °C ends at
+26.9 °C. Requests between steps are rejected before either the setpoint or mode
+is written. Small floating-point errors are normalized to the exact step.
+
+Enter limits and steps in Celsius, including when Home Assistant uses Fahrenheit.
+The thermostat publishes the setpoint, reachable limits and step in the display
+unit. A 0.5 °C step becomes 0.9 °F, so increasing 68 °F to 68.9 °F writes 20.5 °C.
+Floating point targets support fractional steps such as 0.25 °C and 0.05 °C.
+
+The PLC owns the control loop, sensor selection for regulation, and floor limits.
+Changing the displayed temperature source only changes what Home Assistant shows.
+
+- For a fixed operating mode, choose Heat (default), Cool, Heat and cool, or Auto.
+- For **PLC mode selection**, enter the integer code of each supported mode.
+  Leave unsupported modes blank. The same mapping applies to command and feedback.
+- Optionally map heating and cooling activity bits, relative humidity (%),
+  controller output (%) and named presets such as Home and Away.
+  Home Assistant reports idle only when feedback confirms that all actions
+  available in the current mode are inactive. Auto and Heat and cool require
+  both activity bits to confirm idle.
+- For the setpoint, mode and preset, leave feedback empty to read the command
+  symbol. With separate feedback the thermostat waits for the PLC's actual value.
+  An unmapped code appears as unknown. Saving a configuration sends no commands.
+- Rooms on the same PLC can share measurements. Room measurements and separate
+  feedback symbols are read-only for all thermostats, writable variables, light
+  channels and buttons. Symbol matching ignores case and is scoped to one PLC.
+- Share a command between rooms only for the same role and ADS type, with
+  identical setpoint limits and step or identical mode or preset codes.
+  A read-only sensor can monitor a command. Writable variables, light channels
+  and buttons cannot write to thermostat commands. Use the climate entity to
+  set temperatures, modes and presets so the configured limits and codes apply.
+  For older configurations the integration blocks conflicting writes at runtime.
+  Correct the mappings in ADS Manager. A blocked channel prevents the entire
+  light or thermostat command from starting.
+
+For repeated function blocks, create a **Thermostat template** under **Templates**
+using relative paths such as `rWall` and `rTarget`. Under **Entities → Multiple rooms**,
+select the template and add structures such as `GVL.Rooms[1]`. Override individual
+rooms as needed. Saved rooms keep their mappings when the template changes.
+The native options form also accepts a room mapping in YAML.
+
+Example entry under a PLC's `device_profiles` in the YAML backup
+
+```yaml
+- profile_type: climate
+  id: living_room
+  name: Living room
+  wall: {name: GVL.Living.rWall, type: REAL}
+  floor: {name: GVL.Living.rFloor, type: REAL}
+  primary: wall
+  target:
+    name: GVL.Living.rSet
+    type: REAL
+    min: 16
+    max: 28
+    step: 0.5
+    feedback: {name: GVL.Living.rActualSet, type: REAL}
+  mode:
+    name: GVL.Living.nMode
+    type: INT
+    feedback: {name: GVL.Living.nActualMode, type: INT}
+    values: {"off": 0, heat: 10, cool: 20, heat_cool: 30, auto: 40}
+  heating: {name: GVL.Living.bHeating, type: BOOL}
+  cooling: {name: GVL.Living.bCooling, type: BOOL}
+  humidity: {name: GVL.Living.rHumidity, type: REAL}
+  output: {name: GVL.Living.rOutput, type: REAL}
+  preset:
+    name: GVL.Living.nPreset
+    type: INT
+    values: {Home: 1, Away: 2, Night: 3}
+```
+
+For a floor-only heating zone, keep `floor` and `target`, omit `wall` and
+`primary`, and replace the `mode` block with `fixed_mode: heat`. Quote `"off"`
+in YAML so it remains a string. Keep the profile ID stable across renames.
+Backups store room templates under `climate_templates`.
+
+### ADS Room Climate dashboard card
+
+After updating the integration, restart Home Assistant and refresh your browser.
+In an editable dashboard, choose **Edit dashboard → Add card → ADS Room Climate**.
+Select the room thermostat and save. The integration registers the card automatically.
+It uses Home Assistant's thermostat dial and leaves the standard entity dialog unchanged.
+
+When the card is too narrow for the dial's temperature buttons, a separate
+minus and plus row appears below the dial. The layout follows the card width,
+including when you resize a dashboard column. Both layouts count steps from the
+minimum. The compact control supports the arrow keys, Home and End. If the
+native dial rounds a setpoint because the minimum has more decimal places than
+the step, the wide card also shows the exact setpoint below it. Use automatic row
+height so the button row and any extra sensors have room. The number of
+columns alone does not determine the card width.
+
+![ADS Room Climate in Finnish with a 35% output and a floor sensor](docs/ads-room-climate-card.png)
+![Narrow card with temperature buttons below the dial](docs/ads-room-climate-card-narrow.png)
+
+The **Controller output** mapping in ADS Manager supplies the `control_output`
+attribute in percent. The card displays it once. A missing sample displays a dash,
+and rooms without this mapping omit the row. The original sensor remains available
+for history and automations. Leave it out of **Additional sensors** to avoid a duplicate.
+
+To customize a room later, edit its card. The visual editor and YAML support the
+same settings. Only `type` and `entity` are required. Replace the example entity
+IDs with your own.
+
+```yaml
+type: custom:ads-room-climate-card
+entity: climate.living_room
+name: Living room
+show_current_as_primary: false
+show_modes: true
+show_presets: true
+show_output: true
+output_name: Controller output
+show_output_bar: true
+sensors:
+  - sensor.living_room_floor_temperature
+  - sensor.living_room_humidity
+```
+
+The switches above show their defaults. With **Show operating modes** enabled,
+a room with a single mode shows a read-only **Operating mode** row. Rooms with
+multiple modes show selection buttons. Presets appear when configured.
+Hide the bar to keep just the percentage.
+The bar shows the magnitude up to 100%, while the number retains the sign.
+Select any additional sensor row to open its details. Changing the thermostat
+keeps the explicit sensor list, so check these selections when copying a card
+to another room.
+
+#### Example in a four-section grid
+
+The left card spans 9 of 48 columns. Both cards on the right span 6 columns.
+At this width the mode and output values move below their labels.
+
+![Thermostats at 9/48 and 6/48 width](docs/ads-room-climate-grid.png)
+
+#### Optional popup on a dashboard
+
+With [Browser Mod](https://github.com/thomasloven/hass-browser_mod/blob/master/documentation/dashboard-cards.md#popup-card---replace-more-info-dialog-of-an-entity)
+installed, add this popup card to a dashboard view. Use your thermostat's entity
+ID in both places. Opening its more-info dialog from that view will show the ADS
+card. Set `popup_card_all_views` to `true` for all views of this dashboard.
+This leaves the system dialog unchanged outside that scope.
+
+```yaml
+type: custom:popup-card
+target:
+  entity_id: climate.living_room
+popup_card_all_views: false
+card:
+  type: custom:ads-room-climate-card
+  entity: climate.living_room
+```
 
 ## Light Profiles
 
@@ -476,7 +649,7 @@ Changing an attached entity's PLC path creates a new entity.
 ### ADS notifications (asynchronous)
 
 - Used when `async_read` is enabled for a variable
-- Also used automatically for light control feedback
+- Also used automatically for light feedback and room measurements and feedback
 - Notifications update the state as they arrive. Polling keeps its own schedule.
 - The integration checks the PLC connection at each polling interval, including
   connections configured entirely for notifications. A lost connection makes
@@ -491,6 +664,7 @@ Changing an attached entity's PLC path creates a new entity.
 | `BYTE/WORD/DWORD/INT/DINT/REAL/LREAL` | No | `sensor` |
 | `BYTE/WORD/DWORD/INT/DINT/REAL/LREAL` | Yes | `number` |
 | `STRING` | No | `sensor` |
+| Room profile | N/A | `climate` and measurement sensors |
 | Light profile | N/A | `light` |
 | Light sensor (numeric) | No | `sensor` |
 | Light command (`BOOL`) | TRUE on press | `button` |

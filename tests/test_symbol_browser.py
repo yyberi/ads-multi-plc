@@ -15,6 +15,7 @@ from homeassistant.config_entries import (
     SIGNAL_CONFIG_ENTRY_CHANGED,
     ConfigEntryChange,
     ConfigEntryState,
+    ConfigEntries,
 )
 from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.core import HomeAssistant
@@ -239,10 +240,17 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = self.enterContext(TemporaryDirectory())
         self.hass = HomeAssistant(self.directory)
+        self.hass.config_entries = ConfigEntries(self.hass, {})
+        await self.hass.config_entries.async_initialize()
+        if hasattr(dr, "async_setup"):
+            dr.async_setup(self.hass)
         await dr.async_load(self.hass)
         await er.async_load(self.hass)
         self.hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
         self.hass.config.components.add("frontend")
+        self.add_module = self.enterContext(
+            patch("homeassistant.components.frontend.add_extra_js_url")
+        )
         self.entry = SimpleNamespace(
             entry_id="test_plc",
             domain=DOMAIN,
@@ -314,6 +322,13 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(classes["switch"]["outlet"], [""])
         paths = self.hass.http.async_register_static_paths.await_args.args[0]
         self.assertTrue((Path(paths[0].path) / "plc-symbol-browser.js").is_file())
+        for extension in ("js", "css"):
+            self.assertTrue(
+                (Path(paths[0].path) / f"ads-room-climate-card.{extension}").is_file()
+            )
+        self.add_module.assert_called_once_with(
+            self.hass, paths[0].url_path + "/ads-room-climate-card.js"
+        )
         custom_panel = panel.config["_panel_custom"]
         self.assertTrue(paths[0].url_path.endswith("/" + custom_panel["name"]))
         self.assertEqual(
@@ -1293,6 +1308,315 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(updated["templates"], [])
         self.assertEqual(updated["lights"], configuration["lights"])
+
+    async def test_command_ownership_in_manager_batches_edits_and_options(self):
+        view = await self.send("configuration")
+
+        def mapping(target):
+            return {
+                "wall": {"name": "wall"},
+                "target": {"name": target},
+                "mode": {"name": "operating", "values": {"heat": 1}},
+            }
+
+        def light(name, symbol):
+            return {
+                "name": name,
+                "mapping": {
+                    "on_off": {"name": name + "On"},
+                    "brightness": {"name": symbol},
+                },
+            }
+
+        variable = {
+            "name": "TaRgEt",
+            "type": "REAL",
+            "friendly_name": "Override",
+            "writable": True,
+        }
+        view = await self.send(
+            "save_variable", revision=view["revision"], variable=variable
+        )
+        office = {"name": "Office", "mapping": mapping("target")}
+        den = {"name": "Den", "mapping": mapping("other")}
+        before = self.entry.options
+        with self.assertRaises(HomeAssistantError) as caught:
+            await self.send(
+                "save_climates", revision=view["revision"], climates=[den, office]
+            )
+        for detail in (
+            "TaRgEt",
+            "Office",
+            "Override",
+            "variable.writable",
+            "climate.target",
+        ):
+            self.assertIn(detail, str(caught.exception))
+        self.assertIs(self.entry.options, before)
+        view = await self.send(
+            "save_climates", revision=view["revision"], climates=[den]
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "climate.target"):
+            await self.send(
+                "save_climates",
+                revision=view["revision"],
+                climates=[{**office, "id": view["climates"][0]["id"]}],
+            )
+        bad = light("Hall", "operating")
+        good = light("Porch", "dim")
+        with self.assertRaisesRegex(HomeAssistantError, "light.brightness"):
+            await self.send(
+                "save_lights", revision=view["revision"], lights=[good, bad]
+            )
+        view = await self.send("save_lights", revision=view["revision"], lights=[good])
+        before = self.entry.options
+        with self.assertRaisesRegex(HomeAssistantError, "climate.mode"):
+            await self.send(
+                "save_lights",
+                revision=view["revision"],
+                lights=[{**bad, "id": view["lights"][0]["id"]}],
+            )
+        other = {**variable, "name": "OTHER"}
+        with self.assertRaisesRegex(HomeAssistantError, "variable.writable"):
+            await self.send("save_variable", revision=view["revision"], variable=other)
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_command_owners"
+        flow.context = {}
+        await flow.async_step_init()
+        form = await flow.async_step_add_variable(other)
+        self.assertEqual(form["errors"]["name"], "climate_symbol_conflict")
+        for detail in (
+            "Override",
+            "Den",
+            "climate.target",
+            "variable.writable",
+            "OTHER",
+        ):
+            self.assertIn(detail, str(form["description_placeholders"]))
+        fields = {
+            "profile_name": "Hall",
+            "on_off_symbol": "on",
+            "brightness_symbol": "operating",
+        }
+        form = await flow.async_step_add_light(fields)
+        self.assertEqual(form["errors"]["base"], "climate_symbol_conflict")
+        for detail in ("Hall", "Den", "climate.mode", "light.brightness", "operating"):
+            self.assertIn(detail, str(form["description_placeholders"]))
+        await flow.async_step_edit_light_select({"light_name": "Porch"})
+        form = await flow.async_step_edit_light({**fields, "profile_name": "Porch"})
+        self.assertIn("climate.mode", str(form["description_placeholders"]))
+        await flow.async_step_manage_climate({"room": "-"})
+        form = await flow.async_step_climate(office)
+        self.assertIn("variable.writable", str(form["description_placeholders"]))
+        self.assertIs(self.entry.options, before)
+
+    async def test_manager_and_options_validate_every_room_writer(self):
+        original = await self.send("configuration")
+        office = {
+            "name": "Office",
+            "mapping": {
+                "wall": {"name": "wall"},
+                "heating": {"name": "heat"},
+                "target": {"name": "target"},
+                "mode": {"name": "modeCmd", "values": {"heat": 1}},
+            },
+        }
+        den = {
+            "name": "Den",
+            "mapping": {
+                "floor": {"name": "wall"},
+                "target": {"name": "modeCmd", "type": "INT"},
+            },
+        }
+        with self.assertRaises(HomeAssistantError) as caught:
+            await self.send(
+                "save_climates", revision=original["revision"], climates=[den, office]
+            )
+        for detail in ("Office", "Den", "mode", "target", "modeCmd"):
+            self.assertIn(detail, str(caught.exception))
+        saved = await self.send(
+            "save_climates", revision=original["revision"], climates=[office]
+        )
+        revision = saved["revision"]
+        variable = {"name": "WALL", "type": "REAL", "writable": True}
+        before = self.entry.options
+        with self.assertRaisesRegex(HomeAssistantError, "WALL"):
+            await self.send("save_variable", revision=revision, variable=variable)
+        for mapping in (
+            {"on_off": {"name": "heat"}},
+            {"on_off": {"name": "on"}, "brightness": {"name": "wall", "type": "REAL"}},
+            {
+                "on_off": {"name": "on"},
+                "entities": [
+                    {
+                        "kind": "button",
+                        "type": "BOOL",
+                        "name": "HEAT",
+                        "friendly_name": "Reset",
+                    }
+                ],
+            },
+        ):
+            with (
+                self.subTest(mapping=mapping),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+            ):
+                await self.send(
+                    "save_lights",
+                    revision=revision,
+                    lights=[{"name": "Hall", "mapping": mapping}],
+                )
+        self.assertIs(self.entry.options, before)
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_climate"
+        flow.context = {}
+        await flow.async_step_init()
+        form = await flow.async_step_add_variable(variable)
+        self.assertIn("climate_symbol_conflict", form["errors"].values())
+        errors, _ = flow._validate_and_build_light_profile(
+            {"profile_name": "Hall", "on_off_symbol": "heat"}
+        )
+        self.assertEqual(errors, {"base": "climate_symbol_conflict"})
+        await flow.async_step_manage_climate({"room": "-"})
+        form = await flow.async_step_climate(den)
+        self.assertEqual(form["errors"]["mapping"], "climate_symbol_conflict")
+        for detail in ("Office", "Den", "mode", "target", "modeCmd"):
+            self.assertIn(detail, str(form["description_placeholders"]))
+        read_only = await self.send(
+            "save_variable", revision=revision, variable={**variable, "writable": False}
+        )
+        self.assertFalse(read_only["variables"][0]["writable"])
+
+    async def test_room_commands_cannot_overwrite_shared_readings(self):
+        original = await self.send("configuration")
+        rooms = [
+            {
+                "name": name,
+                "mapping": {
+                    "wall": {"name": "GVL.Shared"},
+                    "target": {"name": f"GVL.{name}.set"},
+                },
+            }
+            for name in ("Hall", "Office")
+        ]
+        revision = original["revision"]
+        with self.assertRaisesRegex(HomeAssistantError, "GVL.Shared"):
+            await self.send(
+                "save_climates",
+                revision=revision,
+                climates=[
+                    rooms[0],
+                    {
+                        "name": "Bath",
+                        "mapping": {
+                            "floor": {"name": "floor"},
+                            "target": {"name": "GVL.Shared"},
+                        },
+                    },
+                ],
+            )
+        saved = await self.send("save_climates", revision=revision, climates=rooms)
+        self.assertEqual(saved["saved"], 2)
+        before = self.entry.options
+        edited = {
+            "id": saved["climates"][1]["id"],
+            "name": "Office",
+            "mapping": {
+                "wall": {"name": "GVL.Other"},
+                "target": {"name": "gvl.shared"},
+            },
+        }
+        with self.assertRaisesRegex(HomeAssistantError, "gvl.shared"):
+            await self.send("save_climates", revision=saved["revision"], climates=[edited])
+        self.assertIs(self.entry.options, before)
+
+    async def test_room_templates_batch_edit_and_yaml(self):
+        original = await self.send("configuration")
+        saved = await self.send(
+            "save_template", revision=original["revision"], profile_type="climate",
+            template={"name": "Room", "mapping": {
+                "wall": {"name": "wall"}, "floor": {"name": "floor"},
+                "target": {"name": "cmd", "feedback": {"name": "actual"}},
+                "mode": {"name": "mode", "values": {"heat": 1, "cool": 2}},
+            }},
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "configuration changed"):
+            await self.send("save_climates", revision=original["revision"],
+                            climates=[{"name": "Room"}])
+        rooms = await self.send(
+            "save_climates", revision=saved["revision"], template="Room",
+            climates=[{"name": "Bedroom", "base": "Rooms[1]"},
+                      {"name": "Bath", "base": "Rooms[2]",
+                       "mapping": {"wall": None, "primary": "floor", "mode": None}}],
+        )
+        bedroom, bath = rooms["climates"]
+        self.assertEqual(bedroom["target"]["feedback"]["name"], "Rooms[1].actual")
+        self.assertEqual(bath["floor"]["name"], "Rooms[2].floor")
+        self.assertEqual(bath["fixed_mode"], "heat")
+        self.assertEqual(rooms["entities"][0]["platforms"], ("climate", "sensor", "sensor"))
+        restored = _validate_import_payload(_entry_to_export_payload(self.entry))
+        self.assertEqual(restored["device_profiles"], rooms["climates"])
+        self.assertEqual(restored["climate_templates"], rooms["climate_templates"])
+        with self.assertRaisesRegex(HomeAssistantError, "Conflicting PLC types"):
+            await self.send("save_variable", revision=rooms["revision"],
+                            variable={"name": "Rooms[1].wall", "type": "INT"})
+        changed = await self.send("save_climates", revision=rooms["revision"], climates=[{
+            "name": "Suite", "id": bedroom["id"], "mapping": {
+                "wall": {"name": "New.wall"}, "target": {"name": "New.target"},
+            }}])
+        self.assertEqual(changed["climates"][0]["id"], bedroom["id"])
+        result = await self.send("remove_items", revision=changed["revision"], items=[
+            {"kind": "climate", "id": bedroom["id"]},
+            {"kind": "climate_template", "id": "Room"},
+        ])
+        self.assertEqual(result["climates"], [bath])
+        self.assertEqual(result["climate_templates"], [])
+
+    async def test_light_editors_and_yaml_agree_on_unicode_names(self):
+        original = await self.send("configuration")
+        saved = await self.send(
+            "save_lights",
+            revision=original["revision"],
+            lights=[
+                {"name": "Straße", "mapping": {"on_off": {"name": "GVL.first"}}},
+                {"name": "Strasse", "mapping": {"on_off": {"name": "GVL.second"}}},
+            ],
+        )
+        self.assertEqual(saved["saved"], 2)
+        flow = AdsMultiOptionsFlow()
+        flow._variables = []
+        flow._device_profiles = saved["lights"]
+        data = {"profile_name": "Straße", "on_off_symbol": "GVL.first"}
+        errors, updated = flow._validate_and_build_light_profile(data, "Straße")
+        self.assertEqual(errors, {})
+        self.assertEqual(updated, saved["lights"][0])
+        data["profile_name"] = "STRASSE"
+        errors, _ = flow._validate_and_build_light_profile(data, "Straße")
+        self.assertEqual(errors, {"profile_name": "light_exists"})
+
+        payload = _entry_to_export_payload(self.entry)
+        self.assertEqual(
+            _validate_import_payload(payload)["device_profiles"], saved["lights"]
+        )
+        payload["device_profiles"] = [
+            {**saved["lights"][0], "name": "STRASSE"},
+            saved["lights"][1],
+        ]
+        with self.assertRaisesRegex(ValueError, "Profile names must be unique"):
+            _validate_import_payload(payload)
+
+        with self.assertRaisesRegex(HomeAssistantError, "already exists"):
+            await self.send(
+                "save_lights",
+                revision=saved["revision"],
+                lights=[
+                    {"name": "STRASSE", "mapping": {"on_off": {"name": "GVL.third"}}}
+                ],
+            )
 
     async def test_template_batch_and_feedback_survive_yaml_and_keep_entity_ids(self):
         original = await self.send("configuration")

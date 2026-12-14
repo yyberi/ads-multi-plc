@@ -213,13 +213,13 @@ class AdsPlcLight(CoordinatorEntity, LightEntity):
                 commands.append(self._prepare_write(self._color_temp, kelvin_value))
                 mode = ColorMode.COLOR_TEMP
 
+        commands.append(self._prepare_write(self._on_off, value=True))
+        for name, _, _ in commands:
+            self.coordinator.check_writable(name)
         for command in commands:
             await self.coordinator.async_write_variable(*command)
         if mode is not None:
             self._attr_color_mode = mode
-        await self.coordinator.async_write_variable(
-            *self._prepare_write(self._on_off, value=True)
-        )
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Kytke valo pois päältä."""

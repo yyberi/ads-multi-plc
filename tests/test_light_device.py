@@ -13,7 +13,7 @@ import yaml
 from homeassistant import config_entries, loader
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import device_registry, entity_registry, frame
+from homeassistant.helpers import area_registry, device_registry, entity_registry, frame
 
 from custom_components import ads_multi
 from custom_components.ads_multi.const import CONFIG_ENTRY_MINOR_VERSION, DOMAIN
@@ -23,7 +23,7 @@ from custom_components.ads_multi.light_profiles import validate_light_profile
 from custom_components.ads_multi.settings import async_import_settings_from_yaml
 
 
-class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
+class AdsDeviceTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         hass = self.hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
         loader.async_setup(hass)
@@ -38,10 +38,12 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             {item.name for item in path.iterdir()},
         )
         hass.config.components.add(DOMAIN)
-        await device_registry.async_load(hass)
-        await entity_registry.async_load(hass)
         hass.config_entries = config_entries.ConfigEntries(hass, {})
         await hass.config_entries.async_initialize()
+        if hasattr(device_registry, "async_setup"):
+            device_registry.async_setup(hass)
+        await device_registry.async_load(hass)
+        await entity_registry.async_load(hass)
         await ads_multi.async_setup(hass, {})
         self.plc = Mock()
         self.plc.add_device_notification.side_effect = [
@@ -116,6 +118,8 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(yaml.safe_load(path.read_text()), sorted(selected))
         return path
 
+
+class LightDeviceTests(AdsDeviceTestCase):
     async def test_options_remove_variable_revokes_homekit_even_after_readding(self):
         switch = {
             "name": "on",
@@ -216,6 +220,43 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await get_homekit_export(self.hass).async_settings())["selected"], []
         )
+
+    async def test_legacy_light_names_keep_both_entities_on_yaml_restore(self):
+        other = validate_light_profile(
+            {
+                "profile_type": "light",
+                "id": "second",
+                "name": "Strasse",
+                "on_off": {"name": "on"},
+            }
+        )
+        entry = await self.setup_light(name="Straße", other_profiles=[other])
+        registry = entity_registry.async_get(self.hass)
+
+        def light_ids():
+            return {
+                item.unique_id: item.id
+                for item in entity_registry.async_entries_for_config_entry(
+                    registry, entry.entry_id
+                )
+                if item.domain == "light"
+            }
+
+        original = light_ids()
+        self.assertEqual(len(original), 2)
+        root = Path(self.hass.config.config_dir)
+        backup = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        plc = backup["entries"][0]
+        plc.pop("climate_templates", None)
+        source = root / "legacy.yaml"
+        source.write_text(yaml.safe_dump(backup))
+        self.assertEqual(
+            await async_import_settings_from_yaml(self.hass, str(source)), (1, 0)
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.options["device_profiles"], plc["device_profiles"])
+        self.assertEqual(light_ids(), original)
+        self.plc.write_by_name.assert_not_called()
 
     async def test_yaml_import_removes_only_retired_light_button_while_unloaded(self):
         entry, path = await self.setup_exported_light()
@@ -510,11 +551,15 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             identifiers={(DOMAIN, registry.async_get("light.hall").unique_id)},
             name="Hall",
         )
-        devices.async_update_device(legacy.id, area_id="downstairs")
+        await area_registry.async_load(self.hass)
+        areas = area_registry.async_get(self.hass)
+        downstairs = areas.async_create("Downstairs")
+        hallway = areas.async_create("Hallway")
+        devices.async_update_device(legacy.id, area_id=downstairs.id)
         registry.async_update_entity(
             "light.hall", new_entity_id="light.front_door", name="Front door"
         )
-        registry.async_update_entity("sensor.hall_runtime", area_id="hallway")
+        registry.async_update_entity("sensor.hall_runtime", area_id=hallway.id)
         registry.async_update_entity(
             "button.hall_reset", disabled_by=entity_registry.RegistryEntryDisabler.USER
         )
@@ -530,8 +575,8 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current.unique_id, previous.unique_id)
             self.assertIsNone(current.device_id)
         self.assertEqual(registry.async_get("light.front_door").name, "Front door")
-        self.assertEqual(registry.async_get("light.front_door").area_id, "downstairs")
-        self.assertEqual(registry.async_get("sensor.hall_runtime").area_id, "hallway")
+        self.assertEqual(registry.async_get("light.front_door").area_id, downstairs.id)
+        self.assertEqual(registry.async_get("sensor.hall_runtime").area_id, hallway.id)
         self.assertTrue(registry.async_get("button.hall_reset").disabled)
         self.assertEqual(self.hass.states.get("light.front_door").state, "on")
         self.plc.write_by_name.assert_not_called()

@@ -21,14 +21,17 @@ from .ads_connection import (
     INTEGER_BOUNDS,
     NUMERIC_BOUNDS,
 )
+from .climate_profiles import validate_climate_profile, validate_climate_template
 from .const import (
     CONF_AMS_NET_ID,
+    CONF_CLIMATE_TEMPLATES,
     CONF_DEVICE_PROFILES,
     CONF_ENABLE_ROUTE,
     CONF_IP_ADDRESS,
     CONF_IP_PORT,
     CONF_LIGHT_TEMPLATES,
     CONF_PLC_NAME,
+    CONF_PROFILE_TYPE,
     CONF_ROUTE_HOST,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
@@ -39,12 +42,17 @@ from .const import (
     DEFAULT_SETTINGS_FILE,
     DOMAIN,
     PROFILE_KEY_NAME,
+    PROFILE_TYPE_CLIMATE,
     SERVICE_EXPORT_SETTINGS,
     SERVICE_FIELD_FILE_PATH,
     SERVICE_FIELD_OVERWRITE_EXISTING,
     SERVICE_IMPORT_SETTINGS,
 )
-from .entity_profiles import ensure_profile_ids
+from .entity_profiles import (
+    ensure_profile_ids,
+    profile_name_key,
+    validate_controller_symbols,
+)
 from .helpers import (
     AUTO_EXPORT_GUARD_KEY,
     RELOADING_FROM_SETTINGS,
@@ -58,7 +66,6 @@ from .helpers import (
 from .light_profiles import (
     validate_light_profile,
     validate_light_templates,
-    validate_symbol_types,
 )
 
 if TYPE_CHECKING:
@@ -103,6 +110,7 @@ _PLC_PAYLOAD_SCHEMA = vol.Schema(
         ),
         vol.Optional(CONF_VARIABLES, default=list): [_VARIABLE_SCHEMA],
         vol.Optional(CONF_DEVICE_PROFILES, default=list): [dict],
+        vol.Optional(CONF_CLIMATE_TEMPLATES, default=list): [dict],
         vol.Optional(CONF_LIGHT_TEMPLATES, default=list): [dict],
         vol.Optional(CONF_ENABLE_ROUTE, default=False): cv.boolean,
         vol.Optional(CONF_ROUTE_HOST): vol.All(str, vol.Strip),
@@ -211,6 +219,7 @@ def _entry_to_export_payload(entry: ConfigEntry) -> dict[str, Any]:
         CONF_DEVICE_PROFILES: ensure_profile_ids(
             effective_option(entry, CONF_DEVICE_PROFILES, [])
         ),
+        CONF_CLIMATE_TEMPLATES: effective_option(entry, CONF_CLIMATE_TEMPLATES, []),
         CONF_LIGHT_TEMPLATES: effective_option(entry, CONF_LIGHT_TEMPLATES, []),
         CONF_ENABLE_ROUTE: bool(
             effective_option(entry, CONF_ENABLE_ROUTE, default=False)
@@ -246,6 +255,7 @@ def _build_entry_options_from_payload(payload: dict[str, Any]) -> dict[str, Any]
             CONF_VARIABLES,
             CONF_DEVICE_PROFILES,
             CONF_LIGHT_TEMPLATES,
+            CONF_CLIMATE_TEMPLATES,
             CONF_ENABLE_ROUTE,
             CONF_ROUTE_NAME,
             CONF_ROUTE_HOST,
@@ -294,18 +304,31 @@ def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
         raise ValueError(msg)
     payload[CONF_VARIABLES] = validate_variables(payload[CONF_VARIABLES])
     profiles = [
-        validate_light_profile(profile) for profile in payload[CONF_DEVICE_PROFILES]
+        validate_climate_profile(profile)
+        if str(profile.get(CONF_PROFILE_TYPE)).lower() == PROFILE_TYPE_CLIMATE
+        else validate_light_profile(profile)
+        for profile in payload[CONF_DEVICE_PROFILES]
     ]
-    if len({profile[PROFILE_KEY_NAME].lower() for profile in profiles}) != len(
-        profiles
-    ):
-        msg = "Light profile names must be unique"
+    names = set()
+    for profile in profiles:
+        kind = profile[CONF_PROFILE_TYPE]
+        names.add((kind, profile_name_key(kind, profile[PROFILE_KEY_NAME])))
+    if len(names) != len(profiles):
+        msg = "Profile names must be unique within each type"
         raise ValueError(msg)
-    validate_symbol_types(profiles, payload[CONF_VARIABLES])
-    payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(profiles)
+    validate_controller_symbols(profiles, payload[CONF_VARIABLES])
+    payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(profiles, strict=True)
     payload[CONF_LIGHT_TEMPLATES] = validate_light_templates(
         payload[CONF_LIGHT_TEMPLATES]
     )
+    rooms = [
+        validate_climate_template(template)
+        for template in payload[CONF_CLIMATE_TEMPLATES]
+    ]
+    if len({template["name"].casefold() for template in rooms}) != len(rooms):
+        msg = "Climate template names must be unique."
+        raise ValueError(msg)
+    payload[CONF_CLIMATE_TEMPLATES] = rooms
     return payload
 
 

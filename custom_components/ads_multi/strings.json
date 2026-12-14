@@ -26,7 +26,7 @@
     },
     "abort": {
       "already_configured": "PLC on jo konfiguroitu.",
-      "invalid_import": "Tuotu YAML-konfiguraatio on virheellinen."
+      "invalid_import": "Tuotu YAML-konfiguraatio on virheellinen. {detail}"
     }
   },
   "options": {
@@ -74,7 +74,7 @@
           "writable": "Kirjoitettava",
           "async_read": "Asynkroninen luenta (ADS notification)"
         },
-        "description": "Valitse PLC-symboli tai kirjoita sen koko polku. Valitun symbolin tyyppi tunnistetaan automaattisesti. Laajaa symbolitaulua voi selata PLC Symbol Browser -paneelissa."
+        "description": "Valitse PLC-symboli tai kirjoita sen koko polku. Valitun symbolin tyyppi tunnistetaan automaattisesti. Laajaa symbolitaulua voi selata PLC Symbol Browser -paneelissa. {conflict}"
       },
       "variable_device_class": {
         "title": "Valitse laiteluokka",
@@ -163,7 +163,7 @@
           "blue_max": "Sininen (RGB), maksimi",
           "entities": "Lisäentiteetit (sensori tai TRUE-komennon lähettävä painike)"
         },
-        "description": "Valitse PLC-symbolit tai kirjoita niiden täydet polut. Kun palautesymboli on tyhjä, tila luetaan komentosymbolista."
+        "description": "Valitse PLC-symbolit tai kirjoita niiden täydet polut. Kun palautesymboli on tyhjä, tila luetaan komentosymbolista. {conflict}"
       },
       "edit_light_select": {
         "title": "Valitse muokattava valo",
@@ -211,7 +211,7 @@
           "blue_max": "Sininen (RGB), maksimi",
           "entities": "Lisäentiteetit (sensori tai TRUE-komennon lähettävä painike)"
         },
-        "description": "Valitse PLC-symbolit tai kirjoita niiden täydet polut. Kun palautesymboli on tyhjä, tila luetaan komentosymbolista."
+        "description": "Valitse PLC-symbolit tai kirjoita niiden täydet polut. Kun palautesymboli on tyhjä, tila luetaan komentosymbolista. {conflict}"
       },
       "remove_light": {
         "title": "Poista valo",

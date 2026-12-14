@@ -209,12 +209,12 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
     async def _write(self, **commands: float) -> None:
         """Check even previously saved mappings before writing any command."""
         for role in commands:
-            self.coordinator.check_writable(self._room[role]["name"])
+            self.coordinator.check_writable(self._room[role]["name"], climate_role=role)
         async with self._command_lock:
             for role, value in commands.items():
                 point = self._room[role]
                 await self.coordinator.async_write_variable(
-                    point["name"], point["type"], value
+                    point["name"], point["type"], value, climate_role=role
                 )
 
     def _setpoint(self, value: float | None) -> float:

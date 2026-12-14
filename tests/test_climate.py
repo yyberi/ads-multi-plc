@@ -489,6 +489,258 @@ class ClimateTests(AdsDeviceTestCase):
         )
         self.plc.write_by_name.assert_not_called()
 
+    async def test_legacy_external_writers_cannot_bypass_room_commands(self):
+        self.samples.update(wall=20, target=21, mode=1, preset=1, red=0)
+        office = room(
+            wall={"name": "wall"},
+            target={"name": "target", "min": 16, "max": 25, "step": 0.5},
+            mode={"name": "mode", "values": {"off": 0, "heat": 1}},
+            preset={"name": "preset", "values": {"Home": 1, "Away": 2}},
+        )
+        entry = await self.setup_light(
+            other_profiles=[office, {**office, "id": "den", "name": "Den"}],
+            variables=[
+                {
+                    "name": "target",
+                    "type": "REAL",
+                    "friendly_name": "Override",
+                    "writable": True,
+                },
+                {
+                    "name": "mode",
+                    "type": "INT",
+                    "friendly_name": "Control",
+                    "writable": True,
+                },
+            ],
+            brightness={"name": "mode", "type": "INT"},
+            red={"name": "red"},
+            green={"name": "green"},
+            blue={"name": "preset"},
+        )
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        for entity, value in (
+            ("override", 35),
+            ("override", 15),
+            ("override", 20.3),
+            ("override", 22),
+            ("control", 23),
+        ):
+            with self.subTest(entity=entity, value=value):
+                with self.assertRaises(ServiceValidationError):
+                    await self.hass.services.async_call(
+                        "number",
+                        "set_value",
+                        {"entity_id": f"number.{entity}", "value": value},
+                        blocking=True,
+                    )
+                self.plc.write_by_name.assert_not_called()
+        for fields in ({"brightness": 255}, {"rgb_color": [32, 64, 128]}):
+            with self.subTest(fields=fields):
+                with self.assertRaises(ServiceValidationError):
+                    await self.hass.services.async_call(
+                        "light",
+                        "turn_on",
+                        {"entity_id": "light.hall", **fields},
+                        blocking=True,
+                    )
+                self.plc.write_by_name.assert_not_called()
+        with self.assertRaises(ServiceValidationError):
+            coordinator.write_variable("TaRgEt", "REAL", 35)
+        with self.assertRaises(ServiceValidationError) as caught:
+            await coordinator.async_write_variable("MODE", "INT", 23)
+        for detail in (
+            "Control",
+            "Hall",
+            "Office",
+            "climate.mode",
+            "light.brightness",
+            "variable.writable",
+        ):
+            self.assertIn(detail, str(caught.exception))
+        with self.assertRaises(ServiceValidationError):
+            await coordinator.async_write_variable(
+                "mode", "INT", 2, climate_role="preset"
+            )
+        self.plc.write_by_name.assert_not_called()
+        state = self.hass.states.get("climate.office")
+        self.assertEqual((state.state, state.attributes["temperature"]), ("heat", 21))
+        await self.hass.services.async_call(
+            "climate",
+            "set_temperature",
+            {"entity_id": "climate.den", "temperature": 22.5, "hvac_mode": "heat"},
+            blocking=True,
+        )
+        await self.hass.services.async_call(
+            "climate",
+            "set_preset_mode",
+            {"entity_id": "climate.office", "preset_mode": "Away"},
+            blocking=True,
+        )
+        self.assertEqual(
+            self.plc.write_by_name.call_args_list,
+            [
+                call("target", 22.5, pyads.PLCTYPE_REAL),
+                call("mode", 1, pyads.PLCTYPE_INT),
+                call("preset", 2, pyads.PLCTYPE_INT),
+            ],
+        )
+        self.assertEqual(
+            self.hass.states.get("climate.office").attributes["temperature"], 22.5
+        )
+
+    async def test_yaml_reserves_every_thermostat_command_for_climate_writes(self):
+        entry = await self.setup_light()
+        root = Path(self.hass.config.config_dir)
+        document = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        plc = document["entries"][0]
+        light = plc["device_profiles"][0]
+        office = room(
+            wall={"name": "wall"},
+            mode={"name": "operating", "values": {"off": 0, "heat": 1}},
+            preset={"name": "program", "values": {"Home": 1}},
+        )
+        source = root / "commands.yaml"
+        original = entry.options
+        for role, symbol, kind, channels in (
+            ("target", "TaRgEt", "REAL", ["variable.writable", "light.brightness"]),
+            (
+                "mode",
+                "operating",
+                "INT",
+                [
+                    "variable.writable",
+                    "light.brightness",
+                    "light.on_off",
+                    "light.button",
+                ],
+            ),
+            (
+                "preset",
+                "program",
+                "INT",
+                ["light.color_temp", "light.red", "light.green", "light.blue"],
+            ),
+        ):
+            for channel in channels:
+                extra = {}
+                variables = []
+                writer = "Hall"
+                if channel == "variable.writable":
+                    writer = "Override"
+                    variables = [
+                        {
+                            "name": symbol,
+                            "type": kind,
+                            "friendly_name": writer,
+                            "writable": True,
+                        }
+                    ]
+                elif channel == "light.button":
+                    extra["entities"] = [
+                        {
+                            "kind": "button",
+                            "name": symbol,
+                            "friendly_name": "Reset",
+                            "type": "BOOL",
+                        }
+                    ]
+                elif channel == "light.on_off":
+                    extra["on_off"] = {"name": symbol}
+                else:
+                    key = channel.split(".")[1]
+                    if key in ("red", "green", "blue"):
+                        extra = {
+                            color: {"name": color} for color in ("red", "green", "blue")
+                        }
+                    extra[key] = {"name": symbol, "type": kind}
+                with self.subTest(role=role, channel=channel):
+                    plc.update(
+                        device_profiles=[{**light, **extra}, office],
+                        variables=variables,
+                    )
+                    source.write_text(yaml.safe_dump(document))
+                    with self.assertRaises(HomeAssistantError) as caught:
+                        await async_import_settings_from_yaml(self.hass, str(source))
+                    for detail in (
+                        symbol,
+                        "Office",
+                        writer,
+                        f"climate.{role}",
+                        channel,
+                    ):
+                        self.assertIn(detail, str(caught.exception))
+                    self.assertIs(entry.options, original)
+        aborted = await self.hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": "import"},
+            data={
+                **entry.data,
+                "ams_net_id": "192.0.2.2.1.1",
+                "device_profiles": [office],
+                "variables": [
+                    {
+                        "name": "target",
+                        "type": "REAL",
+                        "friendly_name": "Override",
+                        "writable": True,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(aborted["reason"], "invalid_import")
+        for detail in ("Office", "Override", "climate.target", "variable.writable"):
+            self.assertIn(detail, aborted["description_placeholders"]["detail"])
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_read_only_command_sensor_and_independent_plc_writer(self):
+        self.samples.update(wall=20, target=21)
+        entry = await self.setup_light()
+        root = Path(self.hass.config.config_dir)
+        source = root / "sensors.yaml"
+        document = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        plc = document["entries"][0]
+        plc["device_profiles"].extend(
+            [room(name, wall={"name": "wall"}) for name in ("Office", "Den")]
+        )
+        sensor = {
+            "name": "target",
+            "type": "REAL",
+            "friendly_name": "Setpoint",
+            "writable": False,
+        }
+        plc["variables"] = [sensor]
+        source.write_text(yaml.safe_dump(document))
+        await async_import_settings_from_yaml(self.hass, str(source))
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.hass.states.get("sensor.setpoint").state), 21)
+        await self.hass.services.async_call(
+            "climate",
+            "set_temperature",
+            {"entity_id": "climate.office", "temperature": 22.5},
+            blocking=True,
+        )
+        self.assertEqual(self.hass.states.get("sensor.setpoint").state, "22.5")
+        result = await self.hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": "import"},
+            data={
+                **entry.data,
+                "plc_name": "Other",
+                "ams_net_id": "192.0.2.2.1.1",
+                "ip_address": "192.0.2.2",
+                "device_profiles": [],
+                "variables": [{**sensor, "writable": True}],
+            },
+        )
+        await self.hass.async_block_till_done()
+        other = self.hass.data[DOMAIN][result["result"].entry_id]["coordinator"]
+        await other.async_write_variable("target", "REAL", 35)
+        self.plc.write_by_name.assert_called_with("target", 35, pyads.PLCTYPE_REAL)
+        self.assertEqual(
+            self.hass.states.get("climate.office").attributes["temperature"], 22.5
+        )
+
     async def test_old_settings_protect_all_writers_and_preflight_light(self):
         self.samples.update(wall=20, heating=False, cooling=False, actual=21)
         entry = await self.setup_light(

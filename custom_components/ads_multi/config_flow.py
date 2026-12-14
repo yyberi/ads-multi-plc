@@ -212,13 +212,17 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Luo config entry YAML-importista."""
         if user_input is None:
-            return self.async_abort(reason="invalid_import")
+            return self.async_abort(
+                reason="invalid_import", description_placeholders={"detail": ""}
+            )
 
         ams_net_id = str(user_input.get(CONF_AMS_NET_ID, "")).strip()
         plc_name = str(user_input.get(CONF_PLC_NAME, "")).strip()
         ip_address = str(user_input.get(CONF_IP_ADDRESS, "")).strip()
         if not ams_net_id or not plc_name or not ip_address:
-            return self.async_abort(reason="invalid_import")
+            return self.async_abort(
+                reason="invalid_import", description_placeholders={"detail": ""}
+            )
 
         variables = normalize_variables(user_input.get(CONF_VARIABLES, []))
         try:
@@ -226,8 +230,10 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 user_input.get(CONF_DEVICE_PROFILES, []), strict=True
             )
             validate_controller_symbols(profiles, variables)
-        except ValueError:
-            return self.async_abort(reason="invalid_import")
+        except ValueError as err:
+            return self.async_abort(
+                reason="invalid_import", description_placeholders={"detail": str(err)}
+            )
 
         await self.async_set_unique_id(ams_net_id)
         self._abort_if_unique_id_configured()
@@ -440,6 +446,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Lisää uusi muuttuja."""
         errors: dict[str, str] = {}
+        conflict = ""
         symbols = await self._async_form_symbols()
 
         if user_input is not None:
@@ -459,7 +466,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                     validate_controller_symbols(
                         self._device_profiles, [*self._variables, user_input]
                     )
-                except ClimateSymbolConflictError:
+                except ClimateSymbolConflictError as err:
+                    conflict = str(err)
                     errors["name"] = "climate_symbol_conflict"
                 except SymbolTypeConflictError:
                     errors["type"] = "symbol_type_conflict"
@@ -469,6 +477,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
 
         return self.async_show_form(
             step_id="add_variable",
+            description_placeholders={"conflict": conflict},
             data_schema=self._variable_form_schema(symbols),
             errors=errors,
         )
@@ -650,11 +659,14 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Lisää uusi light-profiili."""
         errors: dict[str, str] = {}
+        placeholders = {"conflict": ""}
         symbols = await self._async_form_symbols()
 
         if user_input is not None:
             user_input = self._light_catalog_values(user_input, symbols, errors)
-            profile_errors, profile = self._validate_and_build_light_profile(user_input)
+            profile_errors, profile = self._validate_and_build_light_profile(
+                user_input, placeholders=placeholders
+            )
             errors.update(profile_errors)
             if not errors and profile is not None:
                 self._device_profiles.append(profile)
@@ -662,6 +674,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
 
         return self.async_show_form(
             step_id="add_light",
+            description_placeholders=placeholders,
             data_schema=self._light_form_schema(symbols),
             errors=errors,
         )
@@ -701,12 +714,14 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             return await self.async_step_init()
 
         errors: dict[str, str] = {}
+        placeholders = {"conflict": ""}
         symbols = await self._async_form_symbols()
         if user_input is not None:
             user_input = self._light_catalog_values(user_input, symbols, errors)
             profile_errors, updated_profile = self._validate_and_build_light_profile(
                 user_input,
                 current_name=original_name,
+                placeholders=placeholders,
             )
             errors.update(profile_errors)
             if not errors and updated_profile is not None:
@@ -722,6 +737,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         defaults = self._light_form_defaults(profile)
         return self.async_show_form(
             step_id="edit_light",
+            description_placeholders=placeholders,
             data_schema=self._light_form_schema(symbols, defaults),
             errors=errors,
         )
@@ -1009,6 +1025,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         self,
         user_input: dict[str, Any],
         current_name: str | None = None,
+        *,
+        placeholders: dict[str, str] | None = None,
     ) -> tuple[dict[str, str], dict[str, Any] | None]:
         """Validoi light-lomake ja rakenna profiili."""
         errors: dict[str, str] = {}
@@ -1022,21 +1040,18 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             errors["on_off_symbol"] = "light_on_off_required"
             return errors, None
 
+        current_profile = (
+            self._find_light_profile(current_name) if current_name else None
+        )
+        others = [p for p in self._device_profiles if p is not current_profile]
         existing = {
             profile_name_key(PROFILE_TYPE_LIGHT, p.get(PROFILE_KEY_NAME, ""))
-            for p in self._device_profiles
-            if p.get(CONF_PROFILE_TYPE) == PROFILE_TYPE_LIGHT
+            for p in get_profiles_by_type(others, PROFILE_TYPE_LIGHT)
         }
-        if current_name:
-            existing.discard(profile_name_key(PROFILE_TYPE_LIGHT, current_name))
-
         if profile_name_key(PROFILE_TYPE_LIGHT, profile_name) in existing:
             errors["profile_name"] = "light_exists"
             return errors, None
 
-        current_profile = (
-            self._find_light_profile(current_name) if current_name else None
-        )
         profile_id = str((current_profile or {}).get(PROFILE_KEY_ID, "")).strip()
         if not profile_id:
             profile_id = available_profile_id(
@@ -1063,9 +1078,10 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             profile[LIGHT_ENTITIES] = extras
         try:
             validated = validate_light_profile(profile)
-            others = [p for p in self._device_profiles if p is not current_profile]
             validate_controller_symbols([*others, validated], self._variables)
-        except ClimateSymbolConflictError:
+        except ClimateSymbolConflictError as err:
+            if placeholders is not None:
+                placeholders["conflict"] = str(err)
             errors["base"] = "climate_symbol_conflict"
         except SymbolTypeConflictError:
             errors["base"] = "symbol_type_conflict"

@@ -14,7 +14,11 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import device_registry, entity_registry, frame
 from homeassistant.helpers.config_validation import custom_serializer
-from voluptuous_serialize import convert
+
+try:
+    from probatio import to_field_list
+except ImportError:  # Older Home Assistant releases use Voluptuous directly.
+    from voluptuous_serialize import convert as to_field_list
 
 from custom_components import ads_multi
 from custom_components.ads_multi import config_flow, light, panel
@@ -78,14 +82,16 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
             {item.name for item in path.iterdir()},
         )
         hass.config.components.add(DOMAIN)
-        await device_registry.async_load(hass)
-        await entity_registry.async_load(hass)
         hass.config_entries = config_entries.ConfigEntries(hass, {})
         if stored_entries:
             await config_entries.ConfigEntryStore(hass).async_save(
                 {"entries": [entry.as_dict() for entry in stored_entries]}
             )
         await hass.config_entries.async_initialize()
+        if hasattr(device_registry, "async_setup"):
+            device_registry.async_setup(hass)
+        await device_registry.async_load(hass)
+        await entity_registry.async_load(hass)
         await ads_multi.async_setup(hass, {})
 
     def make_entry(
@@ -187,7 +193,7 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
         await self.start_hass()
         manager = self.hass.config_entries.flow
         form = await manager.async_init(DOMAIN, context={"source": "user"})
-        schema = convert(form["data_schema"], custom_serializer=custom_serializer)
+        schema = to_field_list(form["data_schema"], custom_serializer=custom_serializer)
         password_field = next(
             item for item in schema if item["name"] == "route_password"
         )
@@ -377,7 +383,7 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(field_names=list(fields)):
                 form = await self.open_route_form(entry)
-                schema = convert(
+                schema = to_field_list(
                     form["data_schema"], custom_serializer=custom_serializer
                 )
                 password_field = next(

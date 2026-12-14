@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from itertools import count
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +23,7 @@ from .const import (
 from .symbols import index_symbols
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from .symbols import SymbolCatalog
 
@@ -177,13 +178,51 @@ def climate_read_only_symbols(profiles: list[dict[str, Any]]) -> set[str]:
     return symbols
 
 
-def climate_write_blocks(profiles: list[dict[str, Any]]) -> dict[str, str]:
-    """Index forbidden writes once per PLC, including incompatible legacy rooms."""
-    blocked = dict.fromkeys(
-        climate_read_only_symbols(profiles), "measurement or feedback"
-    )
+@dataclass
+class ClimateWriteRule:
+    """A reserved symbol may only accept a matching, validated room command."""
+
+    reason: str
+    allowed_role: str | None = None
+    conflicts: list[str] = field(default_factory=list)
+
+    def allows(self, climate_role: str | None) -> bool:
+        """Allow only commands from the owning thermostat role."""
+        return climate_role is not None and climate_role == self.allowed_role
+
+
+def _external_writers(
+    profiles: list[dict[str, Any]], variables: list[dict[str, Any]] | None
+) -> Iterator[tuple[str, str]]:
+    """Yield the symbol and owner of each non-thermostat command."""
+    for variable in variables or ():
+        if variable.get("writable"):
+            name = variable["name"]
+            yield name, f"{variable.get('friendly_name') or name} (variable.writable)"
+    for light, button in light_extras(profiles, "button"):
+        yield (
+            button["name"],
+            f"{light['name']} {button['friendly_name']} (light.button)",
+        )
+    for light in get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT):
+        for role in LIGHT_POINT_KEYS:
+            if role in light:
+                yield light[role]["name"], f"{light['name']} (light.{role})"
+
+
+def climate_write_blocks(
+    profiles: list[dict[str, Any]], variables: list[dict[str, Any]] | None = None
+) -> dict[str, ClimateWriteRule]:
+    """Compile the same per-PLC rules for configuration and legacy runtime writes."""
+    rooms = get_profiles_by_type(profiles, PROFILE_TYPE_CLIMATE)
+    if not rooms:
+        return {}
+    rules = {
+        key: ClimateWriteRule("measurement or feedback")
+        for key in climate_read_only_symbols(profiles)
+    }
     owners = {}
-    for room in get_profiles_by_type(profiles, PROFILE_TYPE_CLIMATE):
+    for room in rooms:
         for role in _ROOM_COMMANDS:
             if role not in room:
                 continue
@@ -193,41 +232,40 @@ def climate_write_blocks(profiles: list[dict[str, Any]]) -> dict[str, str]:
             spec = tuple(
                 point.get(field) for field in ("type", "min", "max", "step", "values")
             )
-            owner, previous_role, previous_spec = owners.setdefault(
-                key, (room["name"], role, spec)
+            owner = f"{room['name']} (climate.{role})"
+            previous, previous_role, previous_spec = owners.setdefault(
+                key, (owner, role, spec)
             )
             if role != previous_role or spec != previous_spec:
-                blocked[key] = (
-                    f"incompatible commands {owner} ({previous_role}) and "
-                    f"{room['name']} ({role})"
+                rules[key] = ClimateWriteRule(
+                    f"incompatible commands {previous} and {owner}"
                 )
-    return blocked
+            else:
+                rules.setdefault(key, ClimateWriteRule(owner, role))
+
+    # Record the incompatible assignments for diagnostics. A legacy external
+    # writer must not disable the validated thermostat that owns the command.
+    def check(name: str, owner: str, climate_role: str | None = None) -> None:
+        rule = rules.get(name.casefold())
+        if rule and not rule.allows(climate_role):
+            rule.conflicts.append(f"{owner} cannot write to {name}: {rule.reason}.")
+
+    for name, owner in _external_writers(profiles, variables):
+        check(name, owner)
+    for room in rooms:
+        for role in _ROOM_COMMANDS:
+            if role in room:
+                check(room[role]["name"], f"{room['name']} (climate.{role})", role)
+    return rules
 
 
 def validate_climate_commands(
     profiles: list[dict[str, Any]], variables: list[dict[str, Any]] | None = None
 ) -> None:
-    """Check all writers after applying edits and resolving templates for a PLC."""
-    blocked = climate_write_blocks(profiles)
-
-    def check(name: str, owner: str) -> None:
-        if reason := blocked.get(name.casefold()):
-            msg = f"{owner} cannot write to {name}: {reason}."
-            raise ClimateSymbolConflictError(msg)
-
-    for variable in variables or ():
-        if variable.get("writable"):
-            check(variable["name"], "Variable")
-    for light, button in light_extras(profiles, "button"):
-        check(button["name"], f"{light['name']} button")
-    for kind, roles in (
-        (PROFILE_TYPE_LIGHT, LIGHT_POINT_KEYS),
-        (PROFILE_TYPE_CLIMATE, _ROOM_COMMANDS),
-    ):
-        for profile in get_profiles_by_type(profiles, kind):
-            for role in roles:
-                if role in profile:
-                    check(profile[role]["name"], f"{profile['name']} {role}")
+    """Reject configurations with any writer that would be denied at runtime."""
+    for rule in climate_write_blocks(profiles, variables).values():
+        if rule.conflicts:
+            raise ClimateSymbolConflictError(" ".join(rule.conflicts))
 
 
 def validate_controller_symbols(

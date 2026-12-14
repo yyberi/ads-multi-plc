@@ -70,7 +70,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         self.ams_net_id = ams_net_id
         self.variables = variables
         self.device_profiles = device_profiles
-        self._write_blocks = climate_write_blocks(device_profiles)
+        self._write_blocks = climate_write_blocks(device_profiles, variables)
         self.read_points = self._build_read_points(variables, device_profiles)
         self._configured_poll_points, self._configured_async_read_points = (
             self._split_read_points(self.read_points)
@@ -504,27 +504,38 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                 poll_points.append(normalized)
         return poll_points, async_points
 
-    def check_writable(self, name: str) -> None:
+    def check_writable(self, name: str, *, climate_role: str | None = None) -> None:
         """Reject conflicting symbols even when the entry predates validation."""
-        if reason := self._write_blocks.get(name.casefold()):
-            msg = f"Cannot write to {name}: {reason}."
+        rule = self._write_blocks.get(name.casefold())
+        if rule and not rule.allows(climate_role):
+            msg = (
+                " ".join(rule.conflicts)
+                or f"Cannot write to {name}: reserved for {rule.reason}."
+            )
             raise ServiceValidationError(msg)
 
     async def async_write_variable(
-        self, var_name: str, var_type: str, value: Any
+        self,
+        var_name: str,
+        var_type: str,
+        value: Any,
+        *,
+        climate_role: str | None = None,
     ) -> None:
         """Write and publish a value unless the PLC sent a newer notification."""
         async with self._write_lock:
             revision = self._point_revisions.get(var_name)
             value = await self.hass.async_add_executor_job(
-                self.write_variable, var_name, var_type, value
+                self.write_variable, var_name, var_type, value, climate_role
             )
             if revision == self._point_revisions.get(var_name):
                 self._publish_point(var_name, value)
 
-    def write_variable(self, var_name: str, var_type: str, value: Any) -> Any:
+    def write_variable(
+        self, var_name: str, var_type: str, value: Any, climate_role: str | None = None
+    ) -> Any:
         """Kirjoita arvo PLC:lle executor-säikeessä."""
-        self.check_writable(var_name)
+        self.check_writable(var_name, climate_role=climate_role)
         var_type = var_type.upper()
         value = validate_ads_write(var_type, value)
         with self._plc_lock:

@@ -13,7 +13,7 @@ import yaml
 from homeassistant import config_entries, loader
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import device_registry, entity_registry, frame
+from homeassistant.helpers import area_registry, device_registry, entity_registry, frame
 
 from custom_components import ads_multi
 from custom_components.ads_multi.const import CONFIG_ENTRY_MINOR_VERSION, DOMAIN
@@ -551,11 +551,15 @@ class LightDeviceTests(AdsDeviceTestCase):
             identifiers={(DOMAIN, registry.async_get("light.hall").unique_id)},
             name="Hall",
         )
-        devices.async_update_device(legacy.id, area_id="downstairs")
+        await area_registry.async_load(self.hass)
+        areas = area_registry.async_get(self.hass)
+        downstairs = areas.async_create("Downstairs")
+        hallway = areas.async_create("Hallway")
+        devices.async_update_device(legacy.id, area_id=downstairs.id)
         registry.async_update_entity(
             "light.hall", new_entity_id="light.front_door", name="Front door"
         )
-        registry.async_update_entity("sensor.hall_runtime", area_id="hallway")
+        registry.async_update_entity("sensor.hall_runtime", area_id=hallway.id)
         registry.async_update_entity(
             "button.hall_reset", disabled_by=entity_registry.RegistryEntryDisabler.USER
         )
@@ -571,8 +575,8 @@ class LightDeviceTests(AdsDeviceTestCase):
             self.assertEqual(current.unique_id, previous.unique_id)
             self.assertIsNone(current.device_id)
         self.assertEqual(registry.async_get("light.front_door").name, "Front door")
-        self.assertEqual(registry.async_get("light.front_door").area_id, "downstairs")
-        self.assertEqual(registry.async_get("sensor.hall_runtime").area_id, "hallway")
+        self.assertEqual(registry.async_get("light.front_door").area_id, downstairs.id)
+        self.assertEqual(registry.async_get("sensor.hall_runtime").area_id, hallway.id)
         self.assertTrue(registry.async_get("button.hall_reset").disabled)
         self.assertEqual(self.hass.states.get("light.front_door").state, "on")
         self.plc.write_by_name.assert_not_called()

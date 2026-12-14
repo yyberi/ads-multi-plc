@@ -460,6 +460,9 @@ Changing the displayed temperature source only changes what Home Assistant shows
   channels and buttons. Symbol matching ignores case and is scoped to one PLC.
 - Share a command between rooms only for the same role and ADS type, with
   identical setpoint limits and step or identical mode or preset codes.
+  A read-only sensor can monitor a command. Writable variables, light channels
+  and buttons cannot write to thermostat commands. Use the climate entity to
+  set temperatures, modes and presets so the configured limits and codes apply.
   For older configurations the integration blocks conflicting writes at runtime.
   Correct the mappings in ADS Manager. A blocked channel prevents the entire
   light or thermostat command from starting.

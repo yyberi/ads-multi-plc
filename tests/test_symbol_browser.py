@@ -15,6 +15,7 @@ from homeassistant.config_entries import (
     SIGNAL_CONFIG_ENTRY_CHANGED,
     ConfigEntryChange,
     ConfigEntryState,
+    ConfigEntries,
 )
 from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.core import HomeAssistant
@@ -239,6 +240,10 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = self.enterContext(TemporaryDirectory())
         self.hass = HomeAssistant(self.directory)
+        self.hass.config_entries = ConfigEntries(self.hass, {})
+        await self.hass.config_entries.async_initialize()
+        if hasattr(dr, "async_setup"):
+            dr.async_setup(self.hass)
         await dr.async_load(self.hass)
         await er.async_load(self.hass)
         self.hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
@@ -1303,6 +1308,109 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(updated["templates"], [])
         self.assertEqual(updated["lights"], configuration["lights"])
+
+    async def test_command_ownership_in_manager_batches_edits_and_options(self):
+        view = await self.send("configuration")
+
+        def mapping(target):
+            return {
+                "wall": {"name": "wall"},
+                "target": {"name": target},
+                "mode": {"name": "operating", "values": {"heat": 1}},
+            }
+
+        def light(name, symbol):
+            return {
+                "name": name,
+                "mapping": {
+                    "on_off": {"name": name + "On"},
+                    "brightness": {"name": symbol},
+                },
+            }
+
+        variable = {
+            "name": "TaRgEt",
+            "type": "REAL",
+            "friendly_name": "Override",
+            "writable": True,
+        }
+        view = await self.send(
+            "save_variable", revision=view["revision"], variable=variable
+        )
+        office = {"name": "Office", "mapping": mapping("target")}
+        den = {"name": "Den", "mapping": mapping("other")}
+        before = self.entry.options
+        with self.assertRaises(HomeAssistantError) as caught:
+            await self.send(
+                "save_climates", revision=view["revision"], climates=[den, office]
+            )
+        for detail in (
+            "TaRgEt",
+            "Office",
+            "Override",
+            "variable.writable",
+            "climate.target",
+        ):
+            self.assertIn(detail, str(caught.exception))
+        self.assertIs(self.entry.options, before)
+        view = await self.send(
+            "save_climates", revision=view["revision"], climates=[den]
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "climate.target"):
+            await self.send(
+                "save_climates",
+                revision=view["revision"],
+                climates=[{**office, "id": view["climates"][0]["id"]}],
+            )
+        bad = light("Hall", "operating")
+        good = light("Porch", "dim")
+        with self.assertRaisesRegex(HomeAssistantError, "light.brightness"):
+            await self.send(
+                "save_lights", revision=view["revision"], lights=[good, bad]
+            )
+        view = await self.send("save_lights", revision=view["revision"], lights=[good])
+        before = self.entry.options
+        with self.assertRaisesRegex(HomeAssistantError, "climate.mode"):
+            await self.send(
+                "save_lights",
+                revision=view["revision"],
+                lights=[{**bad, "id": view["lights"][0]["id"]}],
+            )
+        other = {**variable, "name": "OTHER"}
+        with self.assertRaisesRegex(HomeAssistantError, "variable.writable"):
+            await self.send("save_variable", revision=view["revision"], variable=other)
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_command_owners"
+        flow.context = {}
+        await flow.async_step_init()
+        form = await flow.async_step_add_variable(other)
+        self.assertEqual(form["errors"]["name"], "climate_symbol_conflict")
+        for detail in (
+            "Override",
+            "Den",
+            "climate.target",
+            "variable.writable",
+            "OTHER",
+        ):
+            self.assertIn(detail, str(form["description_placeholders"]))
+        fields = {
+            "profile_name": "Hall",
+            "on_off_symbol": "on",
+            "brightness_symbol": "operating",
+        }
+        form = await flow.async_step_add_light(fields)
+        self.assertEqual(form["errors"]["base"], "climate_symbol_conflict")
+        for detail in ("Hall", "Den", "climate.mode", "light.brightness", "operating"):
+            self.assertIn(detail, str(form["description_placeholders"]))
+        await flow.async_step_edit_light_select({"light_name": "Porch"})
+        form = await flow.async_step_edit_light({**fields, "profile_name": "Porch"})
+        self.assertIn("climate.mode", str(form["description_placeholders"]))
+        await flow.async_step_manage_climate({"room": "-"})
+        form = await flow.async_step_climate(office)
+        self.assertIn("variable.writable", str(form["description_placeholders"]))
+        self.assertIs(self.entry.options, before)
 
     async def test_manager_and_options_validate_every_room_writer(self):
         original = await self.send("configuration")

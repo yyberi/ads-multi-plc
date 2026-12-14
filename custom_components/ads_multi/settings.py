@@ -31,6 +31,7 @@ from .const import (
     CONF_IP_PORT,
     CONF_LIGHT_TEMPLATES,
     CONF_PLC_NAME,
+    CONF_PROFILE_TYPE,
     CONF_ROUTE_HOST,
     CONF_ROUTE_NAME,
     CONF_ROUTE_PASSWORD,
@@ -47,7 +48,7 @@ from .const import (
     SERVICE_FIELD_OVERWRITE_EXISTING,
     SERVICE_IMPORT_SETTINGS,
 )
-from .entity_profiles import ensure_profile_ids, validate_symbol_types
+from .entity_profiles import ensure_profile_ids, profile_name_key, validate_symbol_types
 from .helpers import (
     AUTO_EXPORT_GUARD_KEY,
     RELOADING_FROM_SETTINGS,
@@ -300,16 +301,15 @@ def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
     payload[CONF_VARIABLES] = validate_variables(payload[CONF_VARIABLES])
     profiles = [
         validate_climate_profile(profile)
-        if str(profile.get("profile_type")).lower() == PROFILE_TYPE_CLIMATE
+        if str(profile.get(CONF_PROFILE_TYPE)).lower() == PROFILE_TYPE_CLIMATE
         else validate_light_profile(profile)
         for profile in payload[CONF_DEVICE_PROFILES]
     ]
-    if len(
-        {
-            (profile["profile_type"], profile[PROFILE_KEY_NAME].casefold())
-            for profile in profiles
-        }
-    ) != len(profiles):
+    names = set()
+    for profile in profiles:
+        kind = profile[CONF_PROFILE_TYPE]
+        names.add((kind, profile_name_key(kind, profile[PROFILE_KEY_NAME])))
+    if len(names) != len(profiles):
         msg = "Profile names must be unique within each type"
         raise ValueError(msg)
     validate_symbol_types(profiles, payload[CONF_VARIABLES])

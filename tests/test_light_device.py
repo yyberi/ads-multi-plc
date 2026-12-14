@@ -221,6 +221,43 @@ class LightDeviceTests(AdsDeviceTestCase):
             (await get_homekit_export(self.hass).async_settings())["selected"], []
         )
 
+    async def test_legacy_light_names_keep_both_entities_on_yaml_restore(self):
+        other = validate_light_profile(
+            {
+                "profile_type": "light",
+                "id": "second",
+                "name": "Strasse",
+                "on_off": {"name": "on"},
+            }
+        )
+        entry = await self.setup_light(name="Straße", other_profiles=[other])
+        registry = entity_registry.async_get(self.hass)
+
+        def light_ids():
+            return {
+                item.unique_id: item.id
+                for item in entity_registry.async_entries_for_config_entry(
+                    registry, entry.entry_id
+                )
+                if item.domain == "light"
+            }
+
+        original = light_ids()
+        self.assertEqual(len(original), 2)
+        root = Path(self.hass.config.config_dir)
+        backup = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        plc = backup["entries"][0]
+        plc.pop("climate_templates", None)
+        source = root / "legacy.yaml"
+        source.write_text(yaml.safe_dump(backup))
+        self.assertEqual(
+            await async_import_settings_from_yaml(self.hass, str(source)), (1, 0)
+        )
+        await self.hass.async_block_till_done()
+        self.assertEqual(entry.options["device_profiles"], plc["device_profiles"])
+        self.assertEqual(light_ids(), original)
+        self.plc.write_by_name.assert_not_called()
+
     async def test_yaml_import_removes_only_retired_light_button_while_unloaded(self):
         entry, path = await self.setup_exported_light()
         registry = entity_registry.async_get(self.hass)

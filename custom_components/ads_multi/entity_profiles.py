@@ -37,6 +37,12 @@ def normalize_profiles(raw_profiles: Any) -> list[dict[str, Any]]:
     return [profile for profile in raw_profiles if isinstance(profile, dict)]
 
 
+def profile_name_key(kind: str, name: str) -> str:
+    """Keep distinct legacy light names such as Straße and Strasse restorable."""
+    name = name.strip()
+    return name.lower() if kind == PROFILE_TYPE_LIGHT else name.casefold()
+
+
 def slugify_profile_id(value: str, fallback: str = "light") -> str:
     """Muodosta vakioitu profiili-ID."""
     slug = re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower()).strip("_")
@@ -213,7 +219,7 @@ def apply_profiles(
     reserved_ids = existing_ids.copy()
     edited = set(edited_ids)
     names = {
-        profile[PROFILE_KEY_NAME].casefold()
+        profile_name_key(kind, profile[PROFILE_KEY_NAME])
         for profile in items
         if profile[PROFILE_KEY_ID] not in edited
     }
@@ -221,10 +227,11 @@ def apply_profiles(
     for update in updates:
         profile = validate({**update, CONF_PROFILE_TYPE: kind})
         name = profile[PROFILE_KEY_NAME]
-        if name.casefold() in names:
+        key = profile_name_key(kind, name)
+        if key in names:
             msg = f'A {kind} named "{name}" already exists.'
             raise ValueError(msg)
-        names.add(name.casefold())
+        names.add(key)
         if PROFILE_KEY_ID not in profile:
             profile[PROFILE_KEY_ID] = available_profile_id(name, reserved_ids, kind)
             reserved_ids.add(profile[PROFILE_KEY_ID])

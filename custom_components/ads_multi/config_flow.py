@@ -71,6 +71,7 @@ from .entity_profiles import (
     available_profile_id,
     ensure_profile_ids,
     get_profiles_by_type,
+    profile_name_key,
     validate_symbol_types,
 )
 from .helpers import (
@@ -999,14 +1000,14 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             return errors, None
 
         existing = {
-            p.get(PROFILE_KEY_NAME, "").strip().lower()
+            profile_name_key(PROFILE_TYPE_LIGHT, p.get(PROFILE_KEY_NAME, ""))
             for p in self._device_profiles
             if p.get(CONF_PROFILE_TYPE) == PROFILE_TYPE_LIGHT
         }
         if current_name:
-            existing.discard(current_name.strip().lower())
+            existing.discard(profile_name_key(PROFILE_TYPE_LIGHT, current_name))
 
-        if profile_name.lower() in existing:
+        if profile_name_key(PROFILE_TYPE_LIGHT, profile_name) in existing:
             errors["profile_name"] = "light_exists"
             return errors, None
 

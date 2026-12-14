@@ -1346,6 +1346,48 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["climates"], [bath])
         self.assertEqual(result["climate_templates"], [])
 
+    async def test_light_editors_and_yaml_agree_on_unicode_names(self):
+        original = await self.send("configuration")
+        saved = await self.send(
+            "save_lights",
+            revision=original["revision"],
+            lights=[
+                {"name": "Straße", "mapping": {"on_off": {"name": "GVL.first"}}},
+                {"name": "Strasse", "mapping": {"on_off": {"name": "GVL.second"}}},
+            ],
+        )
+        self.assertEqual(saved["saved"], 2)
+        flow = AdsMultiOptionsFlow()
+        flow._variables = []
+        flow._device_profiles = saved["lights"]
+        data = {"profile_name": "Straße", "on_off_symbol": "GVL.first"}
+        errors, updated = flow._validate_and_build_light_profile(data, "Straße")
+        self.assertEqual(errors, {})
+        self.assertEqual(updated, saved["lights"][0])
+        data["profile_name"] = "STRASSE"
+        errors, _ = flow._validate_and_build_light_profile(data, "Straße")
+        self.assertEqual(errors, {"profile_name": "light_exists"})
+
+        payload = _entry_to_export_payload(self.entry)
+        self.assertEqual(
+            _validate_import_payload(payload)["device_profiles"], saved["lights"]
+        )
+        payload["device_profiles"] = [
+            {**saved["lights"][0], "name": "STRASSE"},
+            saved["lights"][1],
+        ]
+        with self.assertRaisesRegex(ValueError, "Profile names must be unique"):
+            _validate_import_payload(payload)
+
+        with self.assertRaisesRegex(HomeAssistantError, "already exists"):
+            await self.send(
+                "save_lights",
+                revision=saved["revision"],
+                lights=[
+                    {"name": "STRASSE", "mapping": {"on_off": {"name": "GVL.third"}}}
+                ],
+            )
+
     async def test_template_batch_and_feedback_survive_yaml_and_keep_entity_ids(self):
         original = await self.send("configuration")
         configuration = await self.send(

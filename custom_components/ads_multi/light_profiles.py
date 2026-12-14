@@ -14,6 +14,7 @@ from .const import (
     LIGHT_KEY_COLOR_TEMP,
     LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
+    LIGHT_POINT_KEYS,
     LIGHT_RGB_KEYS,
     PROFILE_KEY_MAX,
     PROFILE_KEY_MIN,
@@ -23,12 +24,6 @@ from .const import (
 )
 from .entity_profiles import RELATIVE_PATH, validate_symbol_types
 
-LIGHT_POINT_KEYS = (
-    LIGHT_KEY_ON_OFF,
-    LIGHT_KEY_BRIGHTNESS,
-    LIGHT_KEY_COLOR_TEMP,
-    *LIGHT_RGB_KEYS,
-)
 LIGHT_RANGES = {
     LIGHT_KEY_BRIGHTNESS: (0, 100),
     LIGHT_KEY_COLOR_TEMP: (2700, 6500),

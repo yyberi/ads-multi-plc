@@ -10,7 +10,7 @@ import voluptuous as vol
 
 from .ads_connection import INTEGER_BOUNDS, NUMERIC_BOUNDS, validate_numeric_range
 from .const import PROFILE_TYPE_CLIMATE
-from .entity_profiles import RELATIVE_PATH, validate_symbol_types
+from .entity_profiles import RELATIVE_PATH, validate_controller_symbols
 
 TEMPERATURES = ("wall", "floor")
 MEASUREMENTS = (*TEMPERATURES, "humidity", "output")
@@ -109,16 +109,10 @@ def _validate_mapping(item: dict[str, Any]) -> dict[str, Any]:
         item.setdefault("fixed_mode", "heat")
 
     _validate_choices(item)
-    # A writable command must never double as an unrelated measurement.
-    owners = {}
-    for key, point in item.items():
-        if isinstance(point, dict):
-            for signal in (point, point.get("feedback", point)):
-                name = signal["name"].casefold()
-                if owners.setdefault(name, key) != key:
-                    msg = f"Use separate PLC symbols for {owners[name]} and {key}."
-                    raise ValueError(msg)
-    validate_symbol_types([item])
+    # Apply the same rules to a standalone profile or a relative template.
+    validate_controller_symbols(
+        [{"profile_type": PROFILE_TYPE_CLIMATE, "name": "Room template", **item}]
+    )
     return item
 
 

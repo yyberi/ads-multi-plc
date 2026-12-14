@@ -13,13 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 import pyads
 from homeassistant.core import callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .ads_connection import ads_type, validate_ads_write
 from .const import CONF_ASYNC_READ
 from .entity_profiles import (
-    climate_read_only_symbols,
+    climate_write_blocks,
     collect_profile_points,
     light_extras,
 )
@@ -70,7 +70,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
         self.ams_net_id = ams_net_id
         self.variables = variables
         self.device_profiles = device_profiles
-        self.climate_read_only = climate_read_only_symbols(device_profiles)
+        self._write_blocks = climate_write_blocks(device_profiles)
         self.read_points = self._build_read_points(variables, device_profiles)
         self._configured_poll_points, self._configured_async_read_points = (
             self._split_read_points(self.read_points)
@@ -504,6 +504,12 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
                 poll_points.append(normalized)
         return poll_points, async_points
 
+    def check_writable(self, name: str) -> None:
+        """Reject conflicting symbols even when the entry predates validation."""
+        if reason := self._write_blocks.get(name.casefold()):
+            msg = f"Cannot write to {name}: {reason}."
+            raise ServiceValidationError(msg)
+
     async def async_write_variable(
         self, var_name: str, var_type: str, value: Any
     ) -> None:
@@ -518,6 +524,7 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
 
     def write_variable(self, var_name: str, var_type: str, value: Any) -> Any:
         """Kirjoita arvo PLC:lle executor-säikeessä."""
+        self.check_writable(var_name)
         var_type = var_type.upper()
         value = validate_ads_write(var_type, value)
         with self._plc_lock:

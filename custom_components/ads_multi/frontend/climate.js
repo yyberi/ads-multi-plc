@@ -92,7 +92,8 @@ export function roomFields(panel, mapping, relative) {
     sensorInputs, element("p", { class: "hint" }, t("primaryHelp")));
   const limits = ["min", "max", "step"].map((key, index) => field(t(key), text(target[key] ?? [5, 35, ""][index],
     (value) => { target[key] = value; }, { type: "number", step: "any", required: key !== "step", placeholder: t("automatic") })));
-  form.append(section("target", pair(target), element("div", { class: "room-codes" }, limits)));
+  form.append(section("target", pair(target), element("div", { class: "room-codes" }, limits),
+    element("p", { class: "hint" }, t("stepHelp"))));
 
   const modePoint = mapping.mode || {};
   const modeInputs = element("div", {});

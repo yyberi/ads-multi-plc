@@ -385,7 +385,12 @@ entries:
     sender_ams: "192.168.1.10.1.1"
 ```
 
-Note: keep light profile `id` stable. You can change `name`, but if you change `id`, Home Assistant treats it as a new light entity.
+Keep each light or thermostat profile's `id` stable across renames and reordering.
+When restoring YAML, explicit IDs take priority over IDs generated from names.
+Omit `id` on new profiles to have one assigned. Within one PLC and profile type,
+two explicit IDs that normalize to the same value (for example `Hall-1` and
+`hall_1`) stop the restore before any changes are made. A light and a thermostat
+can share an ID.
 
 ## Variable Configuration
 
@@ -431,6 +436,11 @@ highest reachable setpoint. For example, 15.1–27 °C in steps of 0.2 °C ends 
 26.9 °C. Requests between steps are rejected before either the setpoint or mode
 is written. Small floating-point errors are normalized to the exact step.
 
+Enter limits and steps in Celsius, including when Home Assistant uses Fahrenheit.
+The thermostat publishes the setpoint, reachable limits and step in the display
+unit. A 0.5 °C step becomes 0.9 °F, so increasing 68 °F to 68.9 °F writes 20.5 °C.
+Floating point targets support fractional steps such as 0.25 °C and 0.05 °C.
+
 The PLC owns the control loop, sensor selection for regulation, and floor limits.
 Changing the displayed temperature source only changes what Home Assistant shows.
 
@@ -445,10 +455,14 @@ Changing the displayed temperature source only changes what Home Assistant shows
 - For the setpoint, mode and preset, leave feedback empty to read the command
   symbol. With separate feedback the thermostat waits for the PLC's actual value.
   An unmapped code appears as unknown. Saving a configuration sends no commands.
-- Rooms on the same PLC can share measurements. Keep setpoint, mode and preset
-  commands separate from all room measurements and dedicated feedback symbols.
-  If a previously saved mapping conflicts, correct it in ADS Manager before
-  sending commands to that symbol.
+- Rooms on the same PLC can share measurements. Room measurements and separate
+  feedback symbols are read-only for all thermostats, writable variables, light
+  channels and buttons. Symbol matching ignores case and is scoped to one PLC.
+- Share a command between rooms only for the same role and ADS type, with
+  identical setpoint limits and step or identical mode or preset codes.
+  For older configurations the integration blocks conflicting writes at runtime.
+  Correct the mappings in ADS Manager. A blocked channel prevents the entire
+  light or thermostat command from starting.
 
 For repeated function blocks, create a **Thermostat template** under **Templates**
 using relative paths such as `rWall` and `rTarget`. Under **Entities → Multiple rooms**,
@@ -501,8 +515,10 @@ It uses Home Assistant's thermostat dial and leaves the standard entity dialog u
 
 When the card is too narrow for the dial's temperature buttons, a separate
 minus and plus row appears below the dial. The layout follows the card width,
-including when you resize a dashboard column. Both layouts use Home Assistant's
-temperature controls and the same setpoint limits and step. Use automatic row
+including when you resize a dashboard column. Both layouts count steps from the
+minimum. The compact control supports the arrow keys, Home and End. If the
+native dial rounds a setpoint because the minimum has more decimal places than
+the step, the wide card also shows the exact setpoint below it. Use automatic row
 height so the button row and any extra sensors have room. The number of
 columns alone does not determine the card width.
 

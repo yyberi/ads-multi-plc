@@ -1304,6 +1304,85 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["templates"], [])
         self.assertEqual(updated["lights"], configuration["lights"])
 
+    async def test_manager_and_options_validate_every_room_writer(self):
+        original = await self.send("configuration")
+        office = {
+            "name": "Office",
+            "mapping": {
+                "wall": {"name": "wall"},
+                "heating": {"name": "heat"},
+                "target": {"name": "target"},
+                "mode": {"name": "modeCmd", "values": {"heat": 1}},
+            },
+        }
+        den = {
+            "name": "Den",
+            "mapping": {
+                "floor": {"name": "wall"},
+                "target": {"name": "modeCmd", "type": "INT"},
+            },
+        }
+        with self.assertRaises(HomeAssistantError) as caught:
+            await self.send(
+                "save_climates", revision=original["revision"], climates=[den, office]
+            )
+        for detail in ("Office", "Den", "mode", "target", "modeCmd"):
+            self.assertIn(detail, str(caught.exception))
+        saved = await self.send(
+            "save_climates", revision=original["revision"], climates=[office]
+        )
+        revision = saved["revision"]
+        variable = {"name": "WALL", "type": "REAL", "writable": True}
+        before = self.entry.options
+        with self.assertRaisesRegex(HomeAssistantError, "WALL"):
+            await self.send("save_variable", revision=revision, variable=variable)
+        for mapping in (
+            {"on_off": {"name": "heat"}},
+            {"on_off": {"name": "on"}, "brightness": {"name": "wall", "type": "REAL"}},
+            {
+                "on_off": {"name": "on"},
+                "entities": [
+                    {
+                        "kind": "button",
+                        "type": "BOOL",
+                        "name": "HEAT",
+                        "friendly_name": "Reset",
+                    }
+                ],
+            },
+        ):
+            with (
+                self.subTest(mapping=mapping),
+                self.assertRaisesRegex(HomeAssistantError, "invalid_mapping"),
+            ):
+                await self.send(
+                    "save_lights",
+                    revision=revision,
+                    lights=[{"name": "Hall", "mapping": mapping}],
+                )
+        self.assertIs(self.entry.options, before)
+        flow = AdsMultiOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "test_climate"
+        flow.context = {}
+        await flow.async_step_init()
+        form = await flow.async_step_add_variable(variable)
+        self.assertIn("climate_symbol_conflict", form["errors"].values())
+        errors, _ = flow._validate_and_build_light_profile(
+            {"profile_name": "Hall", "on_off_symbol": "heat"}
+        )
+        self.assertEqual(errors, {"base": "climate_symbol_conflict"})
+        await flow.async_step_manage_climate({"room": "-"})
+        form = await flow.async_step_climate(den)
+        self.assertEqual(form["errors"]["mapping"], "climate_symbol_conflict")
+        for detail in ("Office", "Den", "mode", "target", "modeCmd"):
+            self.assertIn(detail, str(form["description_placeholders"]))
+        read_only = await self.send(
+            "save_variable", revision=revision, variable={**variable, "writable": False}
+        )
+        self.assertFalse(read_only["variables"][0]["writable"])
+
     async def test_room_commands_cannot_overwrite_shared_readings(self):
         original = await self.send("configuration")
         rooms = [

@@ -51,8 +51,7 @@ from .const import (
 from .entity_profiles import (
     ensure_profile_ids,
     profile_name_key,
-    validate_climate_commands,
-    validate_symbol_types,
+    validate_controller_symbols,
 )
 from .helpers import (
     AUTO_EXPORT_GUARD_KEY,
@@ -317,9 +316,8 @@ def _validate_import_payload(raw_entry: Any) -> dict[str, Any]:
     if len(names) != len(profiles):
         msg = "Profile names must be unique within each type"
         raise ValueError(msg)
-    validate_climate_commands(profiles)
-    validate_symbol_types(profiles, payload[CONF_VARIABLES])
-    payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(profiles)
+    validate_controller_symbols(profiles, payload[CONF_VARIABLES])
+    payload[CONF_DEVICE_PROFILES] = ensure_profile_ids(profiles, strict=True)
     payload[CONF_LIGHT_TEMPLATES] = validate_light_templates(
         payload[CONF_LIGHT_TEMPLATES]
     )

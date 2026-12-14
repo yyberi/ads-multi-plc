@@ -1,5 +1,6 @@
 """Verify room controls with Home Assistant and simulated TwinCAT feedback."""
 
+from ctypes import c_float
 from pathlib import Path
 from unittest.mock import call
 
@@ -7,6 +8,7 @@ import pyads
 import yaml
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry
+from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
 # HA 2026.9 installs its validation backend on import.
 import voluptuous as vol
@@ -17,7 +19,10 @@ from custom_components.ads_multi.climate_profiles import (
     validate_climate_template,
 )
 from custom_components.ads_multi.const import DOMAIN
-from custom_components.ads_multi.entity_profiles import resolve_mapping
+from custom_components.ads_multi.entity_profiles import (
+    ensure_profile_ids,
+    resolve_mapping,
+)
 from custom_components.ads_multi.settings import async_import_settings_from_yaml
 
 
@@ -160,7 +165,7 @@ class ClimateTests(AdsDeviceTestCase):
             )
 
     async def test_temperature_service_normalizes_both_step_boundaries(self):
-        self.samples.update(wall=20, target=20)
+        self.samples.update(wall=20, target=20, hall_target=16)
         await self.setup_light(
             other_profiles=[
                 room(
@@ -170,7 +175,7 @@ class ClimateTests(AdsDeviceTestCase):
                 room(
                     "Hall",
                     wall={"name": "wall"},
-                    target={"name": "target", "min": 16, "max": 16.2, "step": 0.2},
+                    target={"name": "hall_target", "min": 16, "max": 16.2, "step": 0.2},
                 ),
             ]
         )
@@ -483,6 +488,462 @@ class ClimateTests(AdsDeviceTestCase):
             [p["profile_type"] for p in result["data"]["device_profiles"]], ["light"]
         )
         self.plc.write_by_name.assert_not_called()
+
+    async def test_old_settings_protect_all_writers_and_preflight_light(self):
+        self.samples.update(wall=20, heating=False, cooling=False, actual=21)
+        entry = await self.setup_light(
+            other_profiles=[
+                room(
+                    wall={"name": "wall"},
+                    heating={"name": "heating"},
+                    cooling={"name": "cooling"},
+                    target={"name": "target", "feedback": {"name": "actual"}},
+                )
+            ],
+            variables=[
+                {
+                    "name": "wall",
+                    "type": "REAL",
+                    "friendly_name": "Override",
+                    "writable": True,
+                },
+                {
+                    "name": "heating",
+                    "type": "BOOL",
+                    "friendly_name": "Relay",
+                    "writable": True,
+                },
+                {
+                    "name": "actual",
+                    "type": "REAL",
+                    "friendly_name": "Feedback",
+                    "writable": True,
+                },
+            ],
+            on_off={"name": "cooling"},
+            brightness={"name": "dim"},
+            entities=[
+                {
+                    "kind": "button",
+                    "name": "heating",
+                    "type": "BOOL",
+                    "friendly_name": "Reset",
+                }
+            ],
+        )
+        for entity, action, fields in (
+            ("number.override", "set_value", {"value": 33}),
+            ("number.feedback", "set_value", {"value": 22}),
+            ("switch.relay", "turn_on", {}),
+            ("button.hall_reset", "press", {}),
+            ("light.hall", "turn_on", {"brightness": 128}),
+            ("light.hall", "turn_off", {}),
+        ):
+            with self.subTest(entity=entity, action=action):
+                self.assertIsNotNone(self.hass.states.get(entity))
+                with self.assertRaises(ServiceValidationError):
+                    await self.hass.services.async_call(
+                        entity.split(".")[0],
+                        action,
+                        {"entity_id": entity, **fields},
+                        blocking=True,
+                    )
+                self.plc.write_by_name.assert_not_called()
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        with self.assertRaises(ServiceValidationError):
+            coordinator.write_variable("WALL", "REAL", 33)
+        self.plc.write_by_name.assert_not_called()
+        self.assertEqual(
+            self.hass.states.get("climate.office").attributes["current_temperature"], 20
+        )
+
+    async def test_old_light_dimmer_cannot_write_floor(self):
+        self.samples.update(floor=20, target=21)
+        await self.setup_light(
+            other_profiles=[room(floor={"name": "floor"})],
+            brightness={"name": "floor", "type": "REAL"},
+        )
+        with self.assertRaises(ServiceValidationError):
+            await self.hass.services.async_call(
+                "light",
+                "turn_on",
+                {"entity_id": "light.hall", "brightness": 128},
+                blocking=True,
+            )
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_yaml_rejects_all_writers_and_incompatible_rooms(self):
+        entry = await self.setup_light()
+        root = Path(self.hass.config.config_dir)
+        document = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        plc = document["entries"][0]
+        light = plc["device_profiles"][0]
+        source = root / "conflict.yaml"
+        original = entry.options
+        office = room(
+            wall={"name": "wall"},
+            cooling={"name": "cooling"},
+            heating={"name": "heating"},
+            mode={"name": "mode", "values": {"off": 0, "heat": 1}},
+            target={"name": "target", "feedback": {"name": "actual"}},
+        )
+        for key, extra, variables in (
+            ("wall", {}, [{"name": "WALL", "type": "REAL", "writable": True}]),
+            ("actual", {}, [{"name": "actual", "type": "REAL", "writable": True}]),
+            ("heating", {}, [{"name": "heating", "type": "BOOL", "writable": True}]),
+            ("cooling", {"on_off": {"name": "cooling"}}, []),
+            ("wall", {"brightness": {"name": "wall", "type": "REAL"}}, []),
+            (
+                "heating",
+                {
+                    "entities": [
+                        {
+                            "name": "heating",
+                            "type": "BOOL",
+                            "kind": "button",
+                            "friendly_name": "Reset",
+                        }
+                    ]
+                },
+                [],
+            ),
+        ):
+            with self.subTest(key=key, extra=extra):
+                plc.update(
+                    device_profiles=[office, {**light, **extra}], variables=variables
+                )
+                source.write_text(yaml.safe_dump(document))
+                with self.assertRaisesRegex(HomeAssistantError, "(?i)" + key):
+                    await async_import_settings_from_yaml(self.hass, str(source))
+                self.assertIs(entry.options, original)
+        for role, other, point in (
+            ("mode", "target", {"name": "MODE", "type": "INT"}),
+            ("mode", "preset", {"name": "mode", "values": {"Home": 1}}),
+            ("mode", "mode", {"name": "mode", "values": {"heat": 2}}),
+            ("target", "target", {"name": "target", "min": 10}),
+            ("target", "target", {"name": "target", "max": 28}),
+            ("target", "target", {"name": "target", "step": 0.2}),
+        ):
+            den = room("Den", wall={"name": "wall"}, **{other: point})
+            for pair in ([office, den], [den, office]):
+                with self.subTest(
+                    role=role, other=other, point=point, first=pair[0]["name"]
+                ):
+                    plc.update(device_profiles=pair, variables=[])
+                    source.write_text(yaml.safe_dump(document))
+                    with self.assertRaises(HomeAssistantError) as caught:
+                        await async_import_settings_from_yaml(self.hass, str(source))
+                    for detail in ("Office", "Den", role, other, point["name"]):
+                        self.assertIn(detail.lower(), str(caught.exception).lower())
+                    self.assertIs(entry.options, original)
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_legacy_room_commands_conflict_before_combined_write(self):
+        self.samples.update(wall=20, target=21, mode=1)
+        await self.setup_light(
+            other_profiles=[
+                room(
+                    wall={"name": "wall"},
+                    mode={"name": "mode", "values": {"off": 0, "heat": 1}},
+                ),
+                room(
+                    "Den", wall={"name": "wall"}, target={"name": "mode", "type": "INT"}
+                ),
+            ]
+        )
+        for name, fields in (("office", {"hvac_mode": "heat"}), ("den", {})):
+            with self.assertRaises(ServiceValidationError) as caught:
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_temperature",
+                    {"entity_id": f"climate.{name}", "temperature": 23, **fields},
+                    blocking=True,
+                )
+            for detail in ("Office", "Den", "mode", "target"):
+                self.assertIn(detail, str(caught.exception))
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_compatible_rooms_and_separate_plcs(self):
+        self.samples.update(wall=20, target=21, mode=1)
+        mapping = dict(
+            wall={"name": "wall"},
+            mode={"name": "mode", "values": {"off": 0, "heat": 1}},
+        )
+        await self.setup_light(other_profiles=[room(**mapping), room("Den", **mapping)])
+        await self.hass.services.async_call(
+            "climate",
+            "set_temperature",
+            {"entity_id": "climate.den", "temperature": 23, "hvac_mode": "heat"},
+            blocking=True,
+        )
+        self.assertEqual(
+            self.hass.states.get("climate.office").attributes["temperature"], 23
+        )
+        result = await self.hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": "import"},
+            data={
+                "plc_name": "Other",
+                "ams_net_id": "192.0.2.2.1.1",
+                "ip_address": "192.0.2.2",
+                "variables": [
+                    {
+                        "name": "wall",
+                        "friendly_name": "Other",
+                        "type": "REAL",
+                        "writable": True,
+                    }
+                ],
+            },
+        )
+        await self.hass.async_block_till_done()
+        other = self.hass.data[DOMAIN][result["result"].entry_id]["coordinator"]
+        await other.async_write_variable("wall", "REAL", 33)
+        self.plc.write_by_name.assert_called_with("wall", 33, pyads.PLCTYPE_REAL)
+        self.assertEqual(
+            self.hass.states.get("climate.office").attributes["current_temperature"], 20
+        )
+
+    async def test_yaml_explicit_ids_keep_registry_homekit_and_write_targets(self):
+        self.samples.update(wall=20, target=21, other=22, other_on=False)
+        entry = await self.setup_light(other_profiles=[room(wall={"name": "wall"})])
+        registry = entity_registry.async_get(self.hass)
+        selected = ["climate.office", "light.hall"]
+        path = await self.enable_homekit(selected)
+
+        def identities():
+            return [
+                (registry.async_get(key).id, registry.async_get(key).unique_id)
+                for key in [*selected, "sensor.office_wall_temperature"]
+            ]
+
+        original = identities()
+        root = path.parent
+        source = root / "restore.yaml"
+        document = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        plc = document["entries"][0]
+        light, office = plc["device_profiles"]
+        existing = [{**office, "name": "Original"}, {**light, "name": "Original light"}]
+        new = [
+            {
+                "name": "Office",
+                "profile_type": "climate",
+                "wall": {"name": "wall"},
+                "target": {"name": "other"},
+            },
+            {"name": "Hall", "profile_type": "light", "on_off": {"name": "other_on"}},
+        ]
+        for rows in (new + existing, existing + new):
+            plc["device_profiles"] = rows
+            source.write_text(yaml.safe_dump(document))
+            self.assertEqual(
+                await async_import_settings_from_yaml(self.hass, str(source)), (1, 0)
+            )
+            await self.hass.async_block_till_done()
+            self.assertEqual(identities(), original)
+            self.assertEqual(yaml.safe_load(path.read_text()), selected)
+            await self.hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {"entity_id": "climate.office", "temperature": 23},
+                blocking=True,
+            )
+            self.plc.write_by_name.assert_called_with("target", 23, pyads.PLCTYPE_REAL)
+            await self.hass.services.async_call(
+                "light", "turn_on", {"entity_id": "light.hall"}, blocking=True
+            )
+            self.plc.write_by_name.assert_called_with("on", True, pyads.PLCTYPE_BOOL)
+            self.assertEqual(
+                {p["name"]: p["id"] for p in entry.options["device_profiles"]},
+                {
+                    "Original": "office",
+                    "Original light": "hall",
+                    "Office": "office_2",
+                    "Hall": "hall_2",
+                },
+            )
+
+    def test_existing_light_ids_still_load_with_legacy_suffixes(self):
+        profiles = [
+            {"profile_type": "light", "name": label, "id": profile_id}
+            for label, profile_id in (
+                ("Hall 1", "hall_1"),
+                ("Hall-1", "hall_1"),
+                ("Porch", "hall_1_2"),
+            )
+        ]
+        self.assertEqual(
+            [p["id"] for p in ensure_profile_ids(profiles)],
+            ["hall_1", "hall_1_3", "hall_1_2"],
+        )
+
+    async def test_yaml_rejects_normalized_duplicate_ids_per_platform(self):
+        entry = await self.setup_light()
+        root = Path(self.hass.config.config_dir)
+        source = root / "restore.yaml"
+        document = yaml.safe_load((root / "ads_multi_settings.yaml").read_text())
+        plc = document["entries"][0]
+        light = plc["device_profiles"][0]
+        self.samples.update(wall=20, target=21)
+        hall = room("Hall", wall={"name": "wall"})
+        original = entry.options
+        for profile in (light, hall):
+            for duplicate in ("hall", "Hall!"):
+                with self.subTest(kind=profile["profile_type"], duplicate=duplicate):
+                    plc["device_profiles"] = [
+                        profile,
+                        {**profile, "name": "New", "id": duplicate},
+                    ]
+                    source.write_text(yaml.safe_dump(document))
+                    with self.assertRaisesRegex(HomeAssistantError, "(?i)id.*hall"):
+                        await async_import_settings_from_yaml(self.hass, str(source))
+                    self.assertIs(entry.options, original)
+        options = self.hass.config_entries.options
+        menu = await options.async_init(entry.entry_id)
+        form = await options.async_configure(
+            menu["flow_id"], {"next_step_id": "import_settings"}
+        )
+        invalid = await options.async_configure(
+            form["flow_id"], {"file_path": str(source)}
+        )
+        self.assertEqual(invalid["errors"]["base"], "import_failed")
+        self.assertIn("hall", invalid["description_placeholders"]["conflict"])
+        self.assertIs(entry.options, original)
+        plc["device_profiles"] = [light, hall]
+        source.write_text(yaml.safe_dump(document))
+        await async_import_settings_from_yaml(self.hass, str(source))
+        await self.hass.async_block_till_done()
+        self.assertEqual(
+            [p["id"] for p in entry.options["device_profiles"]], ["hall", "hall"]
+        )
+
+    async def test_real_feedback_preserves_off_grid_and_decodes_float32(self):
+        self.samples.update(wall=20, actual=c_float(20.15).value)
+        entry = await self.setup_light(
+            other_profiles=[
+                room(
+                    wall={"name": "wall"},
+                    floor={"name": "wall"},
+                    target={
+                        "name": "cmd",
+                        "feedback": {"name": "actual"},
+                        "step": 0.05,
+                    },
+                )
+            ]
+        )
+
+        def read():
+            return self.hass.states.get("climate.office").attributes["temperature"]
+
+        self.assertEqual(read(), 20.15)
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+        coordinator.async_set_updated_data({**coordinator.data, "actual": 20.163})
+        self.assertEqual(read(), 20.163)
+        self.plc.write_by_name.assert_not_called()
+
+    async def test_precise_setpoint_attributes_and_commands(self):
+        cases = [
+            (5, 0.25, 20.25),
+            (5, 0.05, 20.15),
+            (15.25, 0.5, 20.25),
+            (5, 0.1, 20.1),
+            (15.1, 0.2, 20.1),
+            (5, 0.5, 20.5),
+            (5, 1, 20),
+        ]
+        self.samples.update(wall=20)
+        rooms = []
+        for i, (minimum, step, value) in enumerate(cases):
+            key = f"room{i}"
+            self.samples[key] = value
+            rooms.append(
+                room(
+                    key,
+                    wall={"name": "wall"},
+                    target={"name": key, "min": minimum, "step": step},
+                )
+            )
+        await self.setup_light(other_profiles=rooms)
+        for i, (minimum, step, value) in enumerate(cases):
+            with self.subTest(step=step, minimum=minimum):
+                entity = f"climate.room{i}"
+                attrs = self.hass.states.get(entity).attributes
+                self.assertEqual(
+                    (
+                        attrs["min_temp"],
+                        attrs["target_temp_step"],
+                        attrs["temperature"],
+                    ),
+                    (minimum, step, value),
+                )
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_temperature",
+                    {"entity_id": entity, "temperature": value + step},
+                    blocking=True,
+                )
+                self.plc.write_by_name.assert_called_with(
+                    f"room{i}", round(value + step, 2), pyads.PLCTYPE_REAL
+                )
+
+    async def test_fahrenheit_step_and_celsius_write_boundaries(self):
+        self.hass.config.units = US_CUSTOMARY_SYSTEM
+        self.samples.update(wall=20, target=20, integer=20, precise=20.25)
+        await self.setup_light(
+            other_profiles=[
+                room(wall={"name": "wall"}),
+                room(
+                    "Den",
+                    wall={"name": "wall"},
+                    target={"name": "integer", "type": "INT"},
+                ),
+                room(
+                    "Bath",
+                    wall={"name": "wall"},
+                    target={"name": "precise", "min": 15.25, "step": 0.25},
+                ),
+            ]
+        )
+        for name, key, low, step, value, next_value, expected, kind in (
+            ("office", "target", 41, 0.9, 68, 68.9, 20.5, pyads.PLCTYPE_REAL),
+            ("den", "integer", 41, 1.8, 68, 69.8, 21, pyads.PLCTYPE_INT),
+            ("bath", "precise", 59.45, 0.45, 68.45, 68.9, 20.5, pyads.PLCTYPE_REAL),
+        ):
+            with self.subTest(name=name):
+                entity = f"climate.{name}"
+                attrs = self.hass.states.get(entity).attributes
+                self.assertEqual(
+                    (
+                        attrs["min_temp"],
+                        attrs["max_temp"],
+                        attrs["target_temp_step"],
+                        attrs["temperature"],
+                    ),
+                    (low, 95, step, value),
+                )
+
+                async def send(temp):
+                    await self.hass.services.async_call(
+                        "climate",
+                        "set_temperature",
+                        {"entity_id": entity, "temperature": temp},
+                        blocking=True,
+                    )
+
+                self.plc.write_by_name.reset_mock()
+                for invalid in (68.5, low - 0.01, 95.01):
+                    with self.assertRaises(ServiceValidationError):
+                        await send(invalid)
+                self.plc.write_by_name.assert_not_called()
+                for requested, native in (
+                    (next_value, expected),
+                    (value, self.samples[key]),
+                    (low, 15.25 if name == "bath" else 5),
+                    (95, 35),
+                ):
+                    await send(requested)
+                    self.plc.write_by_name.assert_called_with(key, native, kind)
 
     def test_invalid_profiles(self):
         for mapping in [

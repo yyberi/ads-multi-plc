@@ -42,6 +42,7 @@ from .const import (
     DEFAULT_PORT,
     DOMAIN,
     LIGHT_ENTITIES,
+    LIGHT_POINT_KEYS,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
     PROFILE_TYPE_CLIMATE,
@@ -52,13 +53,13 @@ from .entity_profiles import (
     ensure_profile_ids,
     get_profiles_by_type,
     resolve_mapping,
+    validate_controller_symbols,
     validate_symbol_types,
 )
 from .helpers import effective_option, normalize_variables
 from .homekit_export import ExportError, get_homekit_export
 from .light_profiles import (
     LIGHT_MAPPING,
-    LIGHT_POINT_KEYS,
     MAX_LIGHTS_PER_SAVE,
     validate_light_profile,
     validate_light_template,
@@ -622,7 +623,7 @@ async def _save_variable(
             if previous
             else [*variables, variable]
         )
-        validate_symbol_types(
+        validate_controller_symbols(
             [*configuration["lights"], *configuration["climates"]], rows
         )
     except (ValueError, TypeError, OverflowError, vol.Invalid) as err:

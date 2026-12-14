@@ -39,6 +39,12 @@ LIGHT_KEY_ON_OFF = "on_off"
 LIGHT_KEY_BRIGHTNESS = "brightness"
 LIGHT_KEY_COLOR_TEMP = "color_temp"
 LIGHT_RGB_KEYS = ("red", "green", "blue")
+LIGHT_POINT_KEYS = (
+    LIGHT_KEY_ON_OFF,
+    LIGHT_KEY_BRIGHTNESS,
+    LIGHT_KEY_COLOR_TEMP,
+    *LIGHT_RGB_KEYS,
+)
 LIGHT_ENTITIES = "entities"
 
 # Oletusarvot

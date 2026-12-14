@@ -69,3 +69,24 @@ button:hover span { text-decoration: underline; }
   .row strong { margin-inline-start: 0; grid-column: 2; }
   .sensors button { flex-direction: column; align-items: flex-start; }
 }
+
+.buttons:not([hidden]) {
+  display: grid;
+  grid-template-columns: 44px 1fr 44px;
+  align-items: center;
+  margin: 0 6px 10px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.buttons button {
+  color: var(--primary-text-color);
+  background: var(--secondary-background-color);
+  border-radius: 50%;
+  min-height: 44px;
+  text-align: center;
+  touch-action: manipulation;
+}
+.buttons button:disabled { opacity: 0.4; cursor: default; }
+.buttons span { overflow-wrap: anywhere; }
+.error { margin: 0 12px 12px; color: var(--error-color); }
+.exact { text-align: center; margin-bottom: 12px; font-variant-numeric: tabular-nums; }

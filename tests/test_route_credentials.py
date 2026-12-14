@@ -533,12 +533,12 @@ class RouteCredentialTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "profile_type": "light",
                     "name": label,
-                    "id": profile_id,
+                    **({"id": profile_id} if profile_id else {}),
                     "on_off": {"name": point, "type": "BOOL"},
                 }
                 for label, profile_id, point in (
                     ("Hall 1", "hall_1", "first"),
-                    ("Hall-1", "hall_1", "second"),
+                    ("Hall-1", None, "second"),
                     ("Porch", "hall_1_2", "third"),
                 )
             ],

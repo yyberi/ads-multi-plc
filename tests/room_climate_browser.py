@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import re
 import socket
+from math import isclose
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
@@ -12,6 +14,7 @@ import pyads
 import yaml
 from homeassistant import auth, bootstrap, loader
 from homeassistant.core import HomeAssistant
+from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 from playwright.async_api import async_playwright, expect
 
 from custom_components import ads_multi
@@ -19,6 +22,104 @@ from custom_components.ads_multi.climate_profiles import validate_climate_profil
 from custom_components.ads_multi.const import DOMAIN
 
 CARD = "ads-room-climate-card"
+PLUS = re.compile("increment|Nosta tavoitelämpötilaa")
+MINUS = re.compile("decrement|Laske tavoitelämpötilaa")
+# minimum, step, initial setpoint, ADS type
+GRIDS = {
+    "offset": (15.1, 0.2, 20.1, "REAL"),
+    "quarter": (5, 0.25, 20.25, "REAL"),
+    "fine": (5, 0.05, 20.15, "REAL"),
+    "shifted": (15.25, 0.5, 20.25, "REAL"),
+    "half": (5, 0.5, 20, "REAL"),
+    "whole": (5, 1, 20, "INT"),
+    "tenth": (5, 0.1, 20.1, "REAL"),
+}
+
+
+async def check_grid(page, plc, coordinator, key, *, fahrenheit=False):
+    minimum, step, initial, kind = GRIDS[key]
+    entity = f"climate.{key}"
+    card = page.locator(CARD).first
+    native = page.locator("hui-thermostat-card").filter(has_text="Native")
+    await card.evaluate("(el, entity) => el.setConfig({entity})", entity)
+
+    def display(value):
+        return round(value * 1.8 + 32, 6) if fahrenheit else value
+
+    async def wait_target(value):
+        await page.wait_for_function(
+            """([id, value]) => document.querySelector("home-assistant").hass
+                .states[id].attributes.temperature === value""",
+            arg=[entity, display(value)],
+            timeout=3000,
+        )
+
+    await wait_target(initial)
+
+    async def click(width, direction, expected):
+        if width:
+            await card.evaluate("(el,w) => el.style.width = w + 'px'", width)
+            await expect(card.get_by_role("spinbutton")).to_have_count(
+                int(width == 200)
+            )
+            if key == "shifted" and width == 340 and direction == 1:
+                reading = "68,45 °F" if fahrenheit else "20,25 °C"
+                await expect(card.locator(".exact")).to_contain_text(reading)
+            container = card
+        else:
+            container = native
+        if width == 200:
+            button = container.get_by_role(
+                "button", name=PLUS if direction > 0 else MINUS
+            )
+        else:
+            button = container.get_by_role("button", name="", exact=True).nth(
+                int(direction > 0)
+            )
+        count = plc.write_by_name.call_count
+        await button.click()
+        await page.wait_for_function(
+            "() => window.temperatures.length > 0", timeout=3000
+        )
+        sent = await page.evaluate("window.temperatures.splice(0)")
+        assert len(sent) == 1 and isclose(sent[0], display(expected), abs_tol=1e-9), (
+            key,
+            width,
+            sent,
+            display(expected),
+        )
+        await wait_target(expected)
+        assert plc.write_by_name.call_count == count + 1
+        plc.write_by_name.assert_called_with(
+            key, expected, pyads.PLCTYPE_INT if kind == "INT" else pyads.PLCTYPE_REAL
+        )
+
+    if key == "offset" and not fahrenheit:
+        for width, direction, expected in [
+            (340, 1, 20.3),
+            (200, 1, 20.5),
+            (200, 1, 20.7),
+            (340, -1, 20.5),
+            (200, -1, 20.3),
+            (340, -1, 20.1),
+        ]:
+            await click(width, direction, expected)
+    else:
+        for width in [0, 340, 200] if key == "half" and fahrenheit else [340, 200]:
+            await click(width, 1, round(initial + step, 5))
+            await click(width, -1, initial)
+    if key in ("offset", "half"):
+        for edge, direction in ((minimum, -1), (34.9 if key == "offset" else 35, 1)):
+            before = round(edge - direction * step, 5)
+            coordinator.async_set_updated_data({**coordinator.data, key: before})
+            await wait_target(before)
+            await click(200, direction, edge)
+            await expect(
+                card.get_by_role("button", name=PLUS if direction > 0 else MINUS)
+            ).to_be_disabled()
+            await click(340, -direction, before)
+        coordinator.async_set_updated_data({**coordinator.data, key: initial})
+        await wait_target(initial)
 
 
 async def check_card(hass, host, plc, coordinator):
@@ -90,12 +191,12 @@ async def check_card(hass, host, plc, coordinator):
         for width in (267, 180, 160):
             await card.evaluate("(el, width) => el.style.width = width + 'px'", width)
             await expect(controls).to_be_visible()
-            await expect(card.get_by_role("button", name="decrement")).to_be_visible()
-            await expect(card.get_by_role("button", name="increment")).to_be_visible()
+            await expect(card.get_by_role("button", name=MINUS)).to_be_visible()
+            await expect(card.get_by_role("button", name=PLUS)).to_be_visible()
             assert await card.evaluate("card => card.scrollWidth <= card.clientWidth")
-        await card.get_by_role("button", name="decrement").click()
+        await card.get_by_role("button", name=MINUS).click()
         await expect_target(20.5)
-        await card.get_by_role("button", name="increment").click()
+        await card.get_by_role("button", name=PLUS).click()
         await expect_target(21.0)
         await card.evaluate("el => el.style.width = '268px'")
         await expect(controls).to_have_count(0)
@@ -168,8 +269,8 @@ async def check_card(hass, host, plc, coordinator):
         await expect(wide.get_by_role("button", name="", exact=True)).to_have_count(2)
         await expect(wide.get_by_role("spinbutton")).to_have_count(0)
         for narrow in (short_label, long_label):
-            await expect(narrow.get_by_role("button", name="decrement")).to_be_visible()
-            await expect(narrow.get_by_role("button", name="increment")).to_be_visible()
+            await expect(narrow.get_by_role("button", name=MINUS)).to_be_visible()
+            await expect(narrow.get_by_role("button", name=PLUS)).to_be_visible()
             await expect(narrow.locator(".mode span")).to_have_text("Toimintatila")
             # Standard Finnish labels should fit without breaking words.
             assert await narrow.locator(".mode span, .output span").evaluate_all(
@@ -181,12 +282,51 @@ async def check_card(hass, host, plc, coordinator):
             )
         heights = await cards.evaluate_all("cards => cards.map(c => c.offsetHeight)")
         assert heights[1] == heights[2], heights
-        await short_label.get_by_role("button", name="increment").click()
+        await short_label.get_by_role("button", name=PLUS).click()
         await page.wait_for_function(
             """() => document.querySelector("home-assistant").hass
                 .states["climate.makuuhuone_3"].attributes.temperature === 22.5"""
         )
         plc.write_by_name.assert_called_with("bed_target", 22.5, pyads.PLCTYPE_REAL)
+        await page.close()
+        for fahrenheit in (False, True):
+            if fahrenheit:
+                hass.config.units = US_CUSTOMARY_SYSTEM
+                coordinator.async_set_updated_data(dict(coordinator.data))
+            page = await open_view("steps", 1200)
+            await expect(page.locator(CARD).get_by_role("slider")).to_have_count(1)
+            await page.evaluate("""() => {
+                const hass = document.querySelector("home-assistant").hass;
+                const send = hass.connection.sendMessagePromise.bind(hass.connection);
+                window.temperatures = [];
+                hass.connection.sendMessagePromise = (msg, ...args) => {
+                    if (msg.type === "call_service" && msg.domain === "climate" && msg.service === "set_temperature") {
+                        if (window.rejectNext) {
+                            window.rejectNext = false;
+                            return Promise.reject({message: "Simulated service failure"});
+                        }
+                        window.temperatures.push(msg.service_data.temperature);
+                    }
+                    return send(msg, ...args);
+                };
+            }""")
+            for key in ("half", "whole", "shifted") if fahrenheit else GRIDS:
+                await check_grid(page, plc, coordinator, key, fahrenheit=fahrenheit)
+            if not fahrenheit:
+                card = page.locator(CARD)
+                count = plc.write_by_name.call_count
+                await page.evaluate("window.rejectNext = true")
+                await card.get_by_role("button", name=PLUS).click()
+                await expect(card.get_by_role("alert")).to_have_text(
+                    "Lämpötilan asetus epäonnistui."
+                )
+                assert plc.write_by_name.call_count == count
+                spinner = card.get_by_role("spinbutton")
+                await spinner.press("ArrowUp")
+                await expect(spinner).to_have_attribute("aria-valuenow", "20.2")
+                await expect(card.get_by_role("alert")).to_be_hidden()
+                plc.write_by_name.assert_called_with("tenth", 20.2, pyads.PLCTYPE_REAL)
+            await page.close()
         await browser.close()
         assert not errors, errors
 
@@ -236,7 +376,25 @@ async def main():
             ],
         }
         (root / "ui-lovelace.yaml").write_text(
-            yaml.safe_dump({"views": [{"title": "Rooms", "cards": [card]}, rooms]})
+            yaml.safe_dump(
+                {
+                    "views": [
+                        {"title": "Rooms", "cards": [card]},
+                        rooms,
+                        {
+                            "path": "steps",
+                            "cards": [
+                                {"type": f"custom:{CARD}", "entity": "climate.offset"},
+                                {
+                                    "type": "thermostat",
+                                    "entity": "climate.half",
+                                    "name": "Native",
+                                },
+                            ],
+                        },
+                    ]
+                }
+            )
         )
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -245,7 +403,7 @@ async def main():
         hass.config.skip_pip = True
         loader.async_setup(hass)
         plc = Mock()
-        plc.add_device_notification.side_effect = [(index, 0) for index in range(1, 16)]
+        plc.add_device_notification.side_effect = [(index, 0) for index in range(1, 64)]
         plc.notification.return_value = lambda callback: callback
         samples = dict(
             wall=22.1,
@@ -291,6 +449,25 @@ async def main():
                 "output": {"name": "bed_output"},
             }
         )
+        grids = []
+        for key, (minimum, step, initial, kind) in GRIDS.items():
+            samples[key] = initial
+            grids.append(
+                validate_climate_profile(
+                    {
+                        "profile_type": "climate",
+                        "name": key,
+                        "id": key,
+                        "wall": {"name": "wall"},
+                        "target": {
+                            "name": key,
+                            "min": minimum,
+                            "step": step,
+                            "type": kind,
+                        },
+                    }
+                )
+            )
         with (
             patch.object(ads_multi, "create_plc_connection", return_value=plc),
             patch.object(ads_multi, "resolve_local_ip", return_value="192.0.2.20"),
@@ -319,7 +496,10 @@ async def main():
                 )
                 entry = result["result"]
                 hass.config_entries.async_update_entry(
-                    entry, options={"device_profiles": [profile, bath, bedroom_profile]}
+                    entry,
+                    options={
+                        "device_profiles": [profile, bath, bedroom_profile, *grids]
+                    },
                 )
                 await hass.async_block_till_done()
                 coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]

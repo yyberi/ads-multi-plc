@@ -53,6 +53,7 @@ from .const import (
     LIGHT_ENTITIES,
     LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
+    LIGHT_POINT_KEYS,
     PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
     PROFILE_KEY_MIN,
@@ -67,13 +68,14 @@ from .const import (
 )
 from .entity_profiles import (
     ClimateSymbolConflictError,
+    ProfileIdConflictError,
     SymbolTypeConflictError,
     apply_profiles,
     available_profile_id,
     ensure_profile_ids,
     get_profiles_by_type,
     profile_name_key,
-    validate_climate_commands,
+    validate_controller_symbols,
     validate_symbol_types,
 )
 from .helpers import (
@@ -83,7 +85,6 @@ from .helpers import (
     resolve_sender_ams,
 )
 from .light_profiles import (
-    LIGHT_POINT_KEYS,
     LIGHT_RANGES,
     InvalidRGBError,
     validate_light_profile,
@@ -219,10 +220,13 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not ams_net_id or not plc_name or not ip_address:
             return self.async_abort(reason="invalid_import")
 
-        profiles = ensure_profile_ids(user_input.get(CONF_DEVICE_PROFILES, []))
+        variables = normalize_variables(user_input.get(CONF_VARIABLES, []))
         try:
-            validate_climate_commands(profiles)
-        except ClimateSymbolConflictError:
+            profiles = ensure_profile_ids(
+                user_input.get(CONF_DEVICE_PROFILES, []), strict=True
+            )
+            validate_controller_symbols(profiles, variables)
+        except ValueError:
             return self.async_abort(reason="invalid_import")
 
         await self.async_set_unique_id(ams_net_id)
@@ -236,7 +240,7 @@ class AdsMultiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_AMS_NET_ID: ams_net_id,
             CONF_IP_ADDRESS: ip_address,
             CONF_IP_PORT: int(user_input.get(CONF_IP_PORT, DEFAULT_PORT)),
-            CONF_VARIABLES: normalize_variables(user_input.get(CONF_VARIABLES, [])),
+            CONF_VARIABLES: variables,
             CONF_DEVICE_PROFILES: profiles,
             CONF_CLIMATE_TEMPLATES: user_input.get(CONF_CLIMATE_TEMPLATES, []),
             CONF_LIGHT_TEMPLATES: user_input.get(CONF_LIGHT_TEMPLATES, []),
@@ -390,6 +394,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Palauta integraation asetukset YAML-tiedostosta."""
         errors: dict[str, str] = {}
+        conflict = ""
         if user_input is not None:
             file_path = str(user_input.get(SERVICE_FIELD_FILE_PATH, "")).strip()
             overwrite_existing = bool(
@@ -408,8 +413,12 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                     blocking=True,
                 )
                 return await self.async_step_init()
-            except HomeAssistantError:
+            except HomeAssistantError as err:
                 errors["base"] = "import_failed"
+                if isinstance(
+                    err.__cause__, (ClimateSymbolConflictError, ProfileIdConflictError)
+                ):
+                    conflict = str(err.__cause__)
 
         return self.async_show_form(
             step_id="import_settings",
@@ -421,7 +430,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             ),
             errors=errors,
             description_placeholders={
-                "default_path": f"/config/{DEFAULT_SETTINGS_FILE}"
+                "conflict": conflict,
+                "default_path": f"/config/{DEFAULT_SETTINGS_FILE}",
             },
         )
 
@@ -446,9 +456,11 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                 errors["name"] = "variable_exists"
             if not errors:
                 try:
-                    validate_symbol_types(
+                    validate_controller_symbols(
                         self._device_profiles, [*self._variables, user_input]
                     )
+                except ClimateSymbolConflictError:
+                    errors["name"] = "climate_symbol_conflict"
                 except SymbolTypeConflictError:
                     errors["type"] = "symbol_type_conflict"
             if not errors:
@@ -580,6 +592,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Use the same validated mapping as the Manager and YAML import."""
         errors = {}
+        conflict = ""
         room = self._room or {}
         if user_input is not None:
             if room and user_input.get("remove"):
@@ -603,7 +616,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
                 )
                 symbols = await self._async_form_symbols()
                 validate_symbol_types(saved, catalog=SymbolCatalog(symbols))
-            except ClimateSymbolConflictError:
+            except ClimateSymbolConflictError as err:
+                conflict = str(err)
                 errors["mapping"] = "climate_symbol_conflict"
             except SymbolTypeConflictError:
                 errors["mapping"] = "symbol_type_conflict"
@@ -626,6 +640,7 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             fields[vol.Optional("remove", default=False)] = bool
         return self.async_show_form(
             step_id="climate",
+            description_placeholders={"conflict": conflict},
             data_schema=vol.Schema(fields),
             errors=errors,
         )
@@ -765,8 +780,8 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
             variables = combined.get(CONF_VARIABLES) or []
             if profiles != self._device_profiles or variables != self._variables:
                 try:
-                    validate_symbol_types(profiles, variables)
-                except SymbolTypeConflictError:
+                    validate_controller_symbols(profiles, variables)
+                except (SymbolTypeConflictError, ClimateSymbolConflictError):
                     return self.async_abort(reason="configuration_changed")
         return self.async_create_entry(title="", data=options)
 
@@ -1049,7 +1064,9 @@ class AdsMultiOptionsFlow(config_entries.OptionsFlow):
         try:
             validated = validate_light_profile(profile)
             others = [p for p in self._device_profiles if p is not current_profile]
-            validate_symbol_types([*others, validated], self._variables)
+            validate_controller_symbols([*others, validated], self._variables)
+        except ClimateSymbolConflictError:
+            errors["base"] = "climate_symbol_conflict"
         except SymbolTypeConflictError:
             errors["base"] = "symbol_type_conflict"
         except InvalidRGBError:

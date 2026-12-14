@@ -12,6 +12,7 @@ from .const import (
     CONF_PROFILE_TYPE,
     LIGHT_ENTITIES,
     LIGHT_KEY_FEEDBACK,
+    LIGHT_POINT_KEYS,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
     PROFILE_KEY_TYPE,
@@ -64,11 +65,19 @@ def available_profile_id(
     )
 
 
-def ensure_profile_ids(raw_profiles: Any) -> list[dict[str, Any]]:
+class ProfileIdConflictError(ValueError):
+    """Two explicit IDs normalize to the same ID on the same platform."""
+
+
+def ensure_profile_ids(
+    raw_profiles: Any, *, strict: bool = False
+) -> list[dict[str, Any]]:
     """Preserve assigned IDs and resolve collisions within each HA platform."""
     profiles = [dict(p) for p in normalize_profiles(raw_profiles)]
     for kind in (PROFILE_TYPE_LIGHT, PROFILE_TYPE_CLIMATE):
         items = get_profiles_by_type(profiles, kind)
+        # Sort the references only. The YAML order of profiles stays unchanged.
+        items.sort(key=lambda item: not str(item.get("id", "")).strip())
         preferred = [
             slugify_profile_id(str(p.get("id", "")).strip() or p.get("name", ""), kind)
             for p in items
@@ -78,6 +87,9 @@ def ensure_profile_ids(raw_profiles: Any) -> list[dict[str, Any]]:
         for item, preferred_id in zip(items, preferred, strict=True):
             key = preferred_id
             if key in used:
+                if strict and str(item.get("id", "")).strip():
+                    msg = f"Duplicate {kind} profile ID after normalization: {key}."
+                    raise ProfileIdConflictError(msg)
                 key = available_profile_id(key, reserved | used, kind)
             item[PROFILE_KEY_ID] = key
             used.add(key)
@@ -145,7 +157,7 @@ class SymbolTypeConflictError(ValueError):
 
 
 class ClimateSymbolConflictError(ValueError):
-    """A room command would write to a measurement or feedback symbol."""
+    """A PLC writer conflicts with a room measurement or another command."""
 
 
 def climate_read_only_symbols(profiles: list[dict[str, Any]]) -> set[str]:
@@ -165,17 +177,65 @@ def climate_read_only_symbols(profiles: list[dict[str, Any]]) -> set[str]:
     return symbols
 
 
-def validate_climate_commands(profiles: list[dict[str, Any]]) -> None:
-    """Check all rooms together after resolving templates and replacing edits."""
-    read_only = climate_read_only_symbols(profiles)
+def climate_write_blocks(profiles: list[dict[str, Any]]) -> dict[str, str]:
+    """Index forbidden writes once per PLC, including incompatible legacy rooms."""
+    blocked = dict.fromkeys(
+        climate_read_only_symbols(profiles), "measurement or feedback"
+    )
+    owners = {}
     for room in get_profiles_by_type(profiles, PROFILE_TYPE_CLIMATE):
         for role in _ROOM_COMMANDS:
-            if role in room and room[role]["name"].casefold() in read_only:
-                msg = (
-                    f"{room['name']}: {role} cannot write to measurement or "
-                    f"feedback symbol {room[role]['name']}."
+            if role not in room:
+                continue
+            point = room[role]
+            key = point["name"].casefold()
+            # Feedback may differ. Only the meaning of the written value matters.
+            spec = tuple(
+                point.get(field) for field in ("type", "min", "max", "step", "values")
+            )
+            owner, previous_role, previous_spec = owners.setdefault(
+                key, (room["name"], role, spec)
+            )
+            if role != previous_role or spec != previous_spec:
+                blocked[key] = (
+                    f"incompatible commands {owner} ({previous_role}) and "
+                    f"{room['name']} ({role})"
                 )
-                raise ClimateSymbolConflictError(msg)
+    return blocked
+
+
+def validate_climate_commands(
+    profiles: list[dict[str, Any]], variables: list[dict[str, Any]] | None = None
+) -> None:
+    """Check all writers after applying edits and resolving templates for a PLC."""
+    blocked = climate_write_blocks(profiles)
+
+    def check(name: str, owner: str) -> None:
+        if reason := blocked.get(name.casefold()):
+            msg = f"{owner} cannot write to {name}: {reason}."
+            raise ClimateSymbolConflictError(msg)
+
+    for variable in variables or ():
+        if variable.get("writable"):
+            check(variable["name"], "Variable")
+    for light, button in light_extras(profiles, "button"):
+        check(button["name"], f"{light['name']} button")
+    for kind, roles in (
+        (PROFILE_TYPE_LIGHT, LIGHT_POINT_KEYS),
+        (PROFILE_TYPE_CLIMATE, _ROOM_COMMANDS),
+    ):
+        for profile in get_profiles_by_type(profiles, kind):
+            for role in roles:
+                if role in profile:
+                    check(profile[role]["name"], f"{profile['name']} {role}")
+
+
+def validate_controller_symbols(
+    profiles: list[dict[str, Any]], variables: list[dict[str, Any]] | None = None
+) -> None:
+    """Check permissions and ADS types across a controller's complete configuration."""
+    validate_climate_commands(profiles, variables)
+    validate_symbol_types(profiles, variables)
 
 
 def validate_symbol_types(
@@ -286,7 +346,5 @@ def apply_profiles(
     result.extend(
         profile for profile in accepted if profile[PROFILE_KEY_ID] not in edited
     )
-    if kind == PROFILE_TYPE_CLIMATE:
-        validate_climate_commands(result)
-    validate_symbol_types(result, variables)
+    validate_controller_symbols(result, variables)
     return result, accepted

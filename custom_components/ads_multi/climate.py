@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from asyncio import Lock
+from ctypes import c_float
 from fractions import Fraction
 from math import isfinite
 from typing import TYPE_CHECKING, Any
@@ -83,6 +84,45 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
         if "preset" in room:
             self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
             self._attr_preset_modes = list(room["preset"]["values"])
+
+    def _display_temperature(self, value: Fraction, *, delta: bool = False) -> float:
+        """Convert a native Celsius value once, independently of HA display rounding."""
+        if self.hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT:
+            value = value * 9 / 5 + (0 if delta else 32)
+        return float(value)
+
+    @property
+    def capability_attributes(self) -> dict[str, Any]:
+        """Publish the exact grid, excluding the native service validation margin."""
+        return {
+            **(super().capability_attributes or {}),
+            "min_temp": self._display_temperature(self._minimum),
+            "max_temp": self._display_temperature(
+                self._minimum + self._last_step * self._step
+            ),
+            "target_temp_step": self._display_temperature(self._step, delta=True),
+        }
+
+    @property
+    def state_attributes(self) -> dict[str, Any]:
+        """HA's display precision is at most tenths. Keep the setpoint lossless."""
+        attributes = super().state_attributes
+        value = self.native_target_temperature
+        if value is not None:
+            native = Fraction(str(value))
+            point = self._room["target"]
+            # REAL feedback is binary32. Restore the exact step only if it
+            # encodes to the very same PLC value, leaving off-grid readings intact.
+            if point.get("feedback", point)["type"] == "REAL":
+                index = round((native - self._minimum) / self._step)
+                candidate = self._minimum + index * self._step
+                if (
+                    0 <= index <= self._last_step
+                    and c_float(float(candidate)).value == value
+                ):
+                    native = candidate
+            attributes[ATTR_TEMPERATURE] = self._display_temperature(native)
+        return attributes
 
     def _read(self, role: str) -> Any:
         if role not in self._room:
@@ -169,10 +209,7 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
     async def _write(self, **commands: float) -> None:
         """Check even previously saved mappings before writing any command."""
         for role in commands:
-            name = self._room[role]["name"]
-            if name.casefold() in self.coordinator.climate_read_only:
-                msg = f"Cannot write to measurement or feedback symbol {name}."
-                raise ServiceValidationError(msg)
+            self.coordinator.check_writable(self._room[role]["name"])
         async with self._command_lock:
             for role, value in commands.items():
                 point = self._room[role]

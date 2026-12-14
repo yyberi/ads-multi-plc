@@ -38,12 +38,12 @@ class AdsDeviceTestCase(unittest.IsolatedAsyncioTestCase):
             {item.name for item in path.iterdir()},
         )
         hass.config.components.add(DOMAIN)
+        hass.config_entries = config_entries.ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
         if hasattr(device_registry, "async_setup"):
             device_registry.async_setup(hass)
         await device_registry.async_load(hass)
         await entity_registry.async_load(hass)
-        hass.config_entries = config_entries.ConfigEntries(hass, {})
-        await hass.config_entries.async_initialize()
         await ads_multi.async_setup(hass, {})
         self.plc = Mock()
         self.plc.add_device_notification.side_effect = [

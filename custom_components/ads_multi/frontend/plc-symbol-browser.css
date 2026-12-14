@@ -175,7 +175,9 @@ legend { padding: 0 6px; }
 .light-extra .card-heading { margin: 0; }
 .light-extra { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
 .light-extra > :is(.card-heading, .hint, .check-field) { grid-column: 1 / -1; }
-.mapping-role h3 { grid-column: 1 / -1; }
+.mapping-role > :is(h3, .room-codes, .room-presets) { grid-column: 1 / -1; }
+.room-codes { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.room-presets .room-codes { grid-template-columns: minmax(0, 1fr); margin-bottom: 10px; }
 .signal { display: grid; grid-template-columns: minmax(0, 1fr) minmax(56px, auto); gap: 6px; }
 .batch-row {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 10px;

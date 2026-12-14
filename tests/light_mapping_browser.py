@@ -28,6 +28,83 @@ class LightMappingTests(unittest.TestCase):
         )
         page.goto("http://manager.test/")
 
+    def test_room_editor_sensor_choices_and_mode_mapping(self):
+        page = self.page
+        page.set_default_timeout(3000)
+        page.evaluate(
+            """() => {
+                const panel = window.panel = document.createElement("ads-multi-symbol-browser");
+                panel.configuration = {templates: [], climate_templates: []};
+                panel.status = document.createElement("div");
+                panel.render = () => document.body.replaceChildren(panel.renderEditor(), panel.status);
+                panel.mutate = (command, fields) => { window.saved = {command, ...fields}; };
+                panel.openEditor("climate", {name: "Office"});
+            }"""
+        )
+        page.get_by_label("Temperature sensors", exact=True).select_option("both")
+        page.get_by_label("Wall sensor (°C)", exact=True).fill("MAIN.wall")
+        page.get_by_label("Floor sensor (°C)", exact=True).fill("MAIN.floor")
+        page.get_by_label("Temperature shown on thermostat", exact=True).select_option("floor")
+        page.get_by_label("Command", exact=True).fill("MAIN.target")
+        page.get_by_label("Operating mode control", exact=True).select_option("mapped")
+        page.get_by_label("Command", exact=True).last.fill("MAIN.mode")
+        page.get_by_label("Feedback", exact=True).last.fill("MAIN.actual")
+        page.get_by_label("Heat", exact=True).fill("10")
+        page.get_by_label("Cool", exact=True).fill("20")
+        page.get_by_role("button", name="Save", exact=True).click()
+        saved = page.evaluate("window.saved")
+        self.assertEqual(saved["command"], "save_climates")
+        mapping = saved["climates"][0]["mapping"]
+        self.assertEqual(mapping["primary"], "floor")
+        self.assertEqual(mapping["wall"]["name"], "MAIN.wall")
+        self.assertEqual(mapping["mode"]["values"], {"heat": 10, "cool": 20})
+        self.assertEqual(mapping["mode"]["feedback"]["name"], "MAIN.actual")
+        self.assertNotIn("fixed_mode", mapping)
+        page.get_by_label("Temperature sensors", exact=True).select_option("floor")
+        page.get_by_label("Operating mode control", exact=True).select_option("cool")
+        page.get_by_role("button", name="Save", exact=True).click()
+        mapping = page.evaluate("window.saved.climates[0].mapping")
+        self.assertNotIn("wall", mapping)
+        self.assertNotIn("mode", mapping)
+        self.assertEqual(mapping["fixed_mode"], "cool")
+
+    def test_finnish_room_template_with_floor_only_override(self):
+        page = self.page
+        page.set_default_timeout(4000)
+        page.evaluate(
+            """() => {
+                const panel = window.panel = document.createElement("ads-multi-symbol-browser");
+                panel.hass = {language: "fi", callWS: async ({type}) => ({
+                    get: {name: "ADS"},
+                    plcs: [{id: "test", name: "Test", entity_count: 0}],
+                    configuration: {templates: [], entities: [], climate_templates: [{
+                        name: "Huone", mapping: {
+                            target: {name: "set", type: "REAL", feedback: {name: "act", type: "REAL"}},
+                            wall: {name: "wall", type: "REAL"}, floor: {name: "floor", type: "REAL"},
+                            primary: "wall", fixed_mode: "heat",
+                            preset: {name: "preset", type: "INT", values: {Home: 10, Away: 20}},
+                        }
+                    }]},
+                })[type.split("/").pop()]};
+                panel.mutate = (command, fields) => { window.saved = {command, ...fields}; };
+                document.body.replaceChildren(panel);
+            }"""
+        )
+        page.get_by_role("button", name="Entiteetit", exact=True).click()
+        page.get_by_role("button", name="Monta huonetta").click()
+        page.get_by_label("Malli", exact=True).select_option("Huone")
+        page.get_by_placeholder("GVL_HA.Rooms[1]").fill("Rooms[1]")
+        page.get_by_role("button", name="Lisää polku").click()
+        page.get_by_role("button", name="Ohita mallin kytkentä").click()
+        page.get_by_label("Lämpötila-anturit", exact=True).select_option("floor")
+        page.get_by_role("button", name="Luo termostaatit").click()
+        mapping = page.evaluate("window.saved.climates[0].mapping")
+        self.assertEqual(mapping["floor"]["name"], "Rooms[1].floor")
+        self.assertEqual(mapping["target"]["feedback"]["name"], "Rooms[1].act")
+        self.assertEqual(mapping["preset"]["values"], {"Home": 10, "Away": 20})
+        self.assertIsNone(mapping["wall"])
+        self.assertEqual(mapping["primary"], "floor")
+
     def test_picker_shows_the_same_function_block_symbols_as_the_browser(self):
         page = self.page
         page.evaluate(

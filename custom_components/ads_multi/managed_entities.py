@@ -13,6 +13,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 
 from .ads_connection import NUMERIC_BOUNDS
+from .climate_profiles import MEASUREMENTS, measurement_key
 from .const import (
     CONF_DEVICE_PROFILES,
     CONF_VARIABLES,
@@ -21,6 +22,7 @@ from .const import (
     LIGHT_KEY_ON_OFF,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
+    PROFILE_TYPE_CLIMATE,
     PROFILE_TYPE_LIGHT,
 )
 from .entity_profiles import ensure_profile_ids, get_profiles_by_type, light_extra_key
@@ -57,6 +59,18 @@ def light_members(profile: dict[str, Any]) -> list[tuple[str, str]]:
     ]
 
 
+def climate_members(profile: dict[str, Any]) -> list[tuple[str, str]]:
+    """Include all measurements in room edits, cleanup and HomeKit export."""
+    return [
+        (profile["id"], PROFILE_TYPE_CLIMATE),
+        *(
+            (measurement_key(profile, role), "sensor")
+            for role in MEASUREMENTS
+            if role in profile
+        ),
+    ]
+
+
 def _remove_members(
     hass: HomeAssistant, entry_id: str, members: set[tuple[str, str]]
 ) -> None:
@@ -68,11 +82,11 @@ def _remove_members(
             registry.async_remove(entity_id)
 
 
-def _configured_lights(entry: ConfigEntry) -> list[dict[str, Any]]:
+def _configured_profiles(entry: ConfigEntry, kind: str) -> list[dict[str, Any]]:
     profiles = ensure_profile_ids(
         effective_option(entry, CONF_DEVICE_PROFILES, []) or []
     )
-    return get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
+    return get_profiles_by_type(profiles, kind)
 
 
 @callback
@@ -85,8 +99,10 @@ def async_track_entities(hass: HomeAssistant) -> None:
             for variable in effective_option(entry, CONF_VARIABLES, []) or []
             for platform in variable_platforms(variable)
         }
-        for profile in _configured_lights(entry):
+        for profile in _configured_profiles(entry, PROFILE_TYPE_LIGHT):
             result.update(light_members(profile))
+        for profile in _configured_profiles(entry, PROFILE_TYPE_CLIMATE):
+            result.update(climate_members(profile))
         return result
 
     known = {
@@ -157,6 +173,19 @@ def managed_rows(configuration: dict[str, Any]) -> list[dict[str, Any]]:
         }
         for profile in configuration["lights"]
     ]
+    rooms = []
+    for profile in configuration.get("climates", []):
+        members = climate_members(profile)
+        rooms.append(
+            {
+                "id": profile["id"],
+                "kind": PROFILE_TYPE_CLIMATE,
+                "name": profile["name"],
+                "path": profile["target"]["name"],
+                "platforms": tuple(domain for _, domain in members),
+                "members": members,
+            }
+        )
     variables = [
         {
             "id": variable["name"],
@@ -167,7 +196,7 @@ def managed_rows(configuration: dict[str, Any]) -> list[dict[str, Any]]:
         }
         for variable in configuration["variables"]
     ]
-    return lights + variables
+    return lights + rooms + variables
 
 
 def configured_entities(
@@ -175,7 +204,8 @@ def configured_entities(
 ) -> Iterator[tuple[str, str, RegistryEntry | None]]:
     """Yield the same configured PLC entities for the panel and HomeKit export."""
     configuration = {
-        "lights": _configured_lights(entry),
+        "climates": _configured_profiles(entry, PROFILE_TYPE_CLIMATE),
+        "lights": _configured_profiles(entry, PROFILE_TYPE_LIGHT),
         "variables": effective_option(entry, CONF_VARIABLES, []) or [],
     }
     for row in managed_rows(configuration):

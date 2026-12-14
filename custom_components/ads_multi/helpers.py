@@ -29,6 +29,7 @@ MAX_OCTET_VALUE = 255
 _ENTITY_SUFFIXES = {
     "binary_sensor": "_bs",
     "light": "_light",
+    "climate": "_climate",
     "number": "_num",
     "switch": "_sw",
 }

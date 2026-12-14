@@ -11,6 +11,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
   - `binary_sensor`
   - `switch`
   - `number`
+- Room thermostats with wall and floor sensors, heating, cooling and presets
 - Light profiles with optional brightness, color temperature, RGB, sensors and command buttons
 - Optional automatic ADS route setup during onboarding
 - Hybrid read model:
@@ -71,7 +72,7 @@ During initial setup, provide:
 
 After connection test succeeds, the PLC entry is created.
 
-### 2) Configure PLCs, variables, and lights
+### 2) Configure PLCs, variables, lights, and thermostats
 
 In **Settings → Devices & services → Beckhoff ADS (Multi-PLC)**, use
 **Configure** on a PLC to open Beckhoff ADS Manager with the PLC highlighted. Use it to
@@ -258,6 +259,72 @@ Variable fields:
 - `async_read` (optional):
   - enables ADS notification-based updates for that variable
 
+## Room thermostats
+
+In **Entities → Add entity → Room thermostat**, name the room and choose a wall
+sensor, a floor sensor or both. Each temperature gets its own Home Assistant
+sensor with measurement statistics. With both sensors present, choose which
+temperature the thermostat displays. The wall sensor is the default. If the
+selected reading is lost, the thermostat reports an unknown temperature and the
+other sensor continues to update independently.
+
+Map a writable **Setpoint** in °C. Enter the PLC's limits and increment. The
+defaults are 5–35 °C with a 0.5 °C step for floating point commands and 1 °C for
+integers. Use whole-degree limits and steps for integer commands. The PLC owns
+the control loop, sensor selection for regulation, and floor limits. Changing
+the displayed temperature source only changes what Home Assistant shows.
+
+- For a fixed operating mode, choose Heat (default), Cool, Heat and cool, or Auto.
+- For **PLC mode selection**, enter the integer code of each supported mode.
+  Leave unsupported modes blank. The same mapping applies to command and feedback.
+- Optionally map heating and cooling activity bits, relative humidity (%),
+  controller output (%) and named presets such as Home and Away.
+- For the setpoint, mode and preset, leave feedback empty to read the command
+  symbol. With separate feedback the thermostat waits for the PLC's actual value.
+  An unmapped code appears as unknown. Saving a configuration sends no commands.
+
+For repeated function blocks, create a **Thermostat template** under **Templates**
+using relative paths such as `rWall` and `rTarget`. Under **Entities → Multiple rooms**,
+select the template and add structures such as `GVL.Rooms[1]`. Override individual
+rooms as needed. Saved rooms keep their mappings when the template changes.
+The native options form also accepts a room mapping in YAML.
+
+Example entry under a PLC's `device_profiles` in the YAML backup
+
+```yaml
+- profile_type: climate
+  id: living_room
+  name: Living room
+  wall: {name: GVL.Living.rWall, type: REAL}
+  floor: {name: GVL.Living.rFloor, type: REAL}
+  primary: wall
+  target:
+    name: GVL.Living.rSet
+    type: REAL
+    min: 16
+    max: 28
+    step: 0.5
+    feedback: {name: GVL.Living.rActualSet, type: REAL}
+  mode:
+    name: GVL.Living.nMode
+    type: INT
+    feedback: {name: GVL.Living.nActualMode, type: INT}
+    values: {"off": 0, heat: 10, cool: 20, heat_cool: 30, auto: 40}
+  heating: {name: GVL.Living.bHeating, type: BOOL}
+  cooling: {name: GVL.Living.bCooling, type: BOOL}
+  humidity: {name: GVL.Living.rHumidity, type: REAL}
+  output: {name: GVL.Living.rOutput, type: REAL}
+  preset:
+    name: GVL.Living.nPreset
+    type: INT
+    values: {Home: 1, Away: 2, Night: 3}
+```
+
+For a floor-only heating zone, keep `floor` and `target`, omit `wall` and
+`primary`, and replace the `mode` block with `fixed_mode: heat`. Quote `"off"`
+in YAML so it remains a string. Keep the profile ID stable across renames.
+Backups store room templates under `climate_templates`.
+
 ## Light Profiles
 
 In **Entities → Add entity → Light**, enter a name and a `BOOL` on/off command.
@@ -309,7 +376,7 @@ Changing an attached entity's PLC path creates a new entity.
 ### ADS notifications (asynchronous)
 
 - Used when `async_read` is enabled for a variable
-- Also used automatically for light control feedback
+- Also used automatically for light feedback and room measurements and feedback
 - Notifications update the state as they arrive. Polling keeps its own schedule.
 - The integration checks the PLC connection at each polling interval, including
   connections configured entirely for notifications. A lost connection makes
@@ -324,6 +391,7 @@ Changing an attached entity's PLC path creates a new entity.
 | `BYTE/WORD/DWORD/INT/DINT/REAL/LREAL` | No | `sensor` |
 | `BYTE/WORD/DWORD/INT/DINT/REAL/LREAL` | Yes | `number` |
 | `STRING` | No | `sensor` |
+| Room profile | N/A | `climate` and measurement sensors |
 | Light profile | N/A | `light` |
 | Light sensor (numeric) | No | `sensor` |
 | Light command (`BOOL`) | TRUE on press | `button` |

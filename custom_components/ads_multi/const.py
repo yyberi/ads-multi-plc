@@ -12,6 +12,7 @@ CONF_PLC_NAME = "plc_name"
 CONF_VARIABLES = "variables"
 CONF_ASYNC_READ = "async_read"
 CONF_DEVICE_PROFILES = "device_profiles"
+CONF_CLIMATE_TEMPLATES = "climate_templates"
 CONF_LIGHT_TEMPLATES = "light_templates"
 
 # Route-konfiguraatio
@@ -26,6 +27,7 @@ CONF_ROUTE_PASSWORD_SECRET = "route_password_secret"  # noqa: S105 - Configurati
 
 # Profiilipohjaiset laitteet
 CONF_PROFILE_TYPE = "profile_type"
+PROFILE_TYPE_CLIMATE = "climate"
 PROFILE_TYPE_LIGHT = "light"
 PROFILE_KEY_ID = "id"
 PROFILE_KEY_NAME = "name"
@@ -44,7 +46,15 @@ DEFAULT_PORT = 851
 DEFAULT_UPDATE_INTERVAL = 30  # sekuntia
 
 # Entiteettityypit joita tuetaan
-PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "light", "button"]
+PLATFORMS = [
+    "sensor",
+    "binary_sensor",
+    "switch",
+    "number",
+    "light",
+    "button",
+    "climate",
+]
 
 # Asetusten varmuuskopiointi / palautus
 DEFAULT_SETTINGS_FILE = f"{DOMAIN}_settings.yaml"

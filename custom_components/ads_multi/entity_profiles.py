@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from itertools import count
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import voluptuous as vol
 
 from .const import (
     CONF_PROFILE_TYPE,
@@ -13,7 +15,18 @@ from .const import (
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
     PROFILE_KEY_TYPE,
+    PROFILE_TYPE_CLIMATE,
     PROFILE_TYPE_LIGHT,
+)
+from .symbols import index_symbols
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .symbols import SymbolCatalog
+
+RELATIVE_PATH = re.compile(
+    r"(?:[^.\[\]/\s]+|\[-?\d+(?:,-?\d+)*\])(?:\.[^.\[\]/\s]+|\[-?\d+(?:,-?\d+)*\])*"
 )
 
 
@@ -24,15 +37,17 @@ def normalize_profiles(raw_profiles: Any) -> list[dict[str, Any]]:
     return [profile for profile in raw_profiles if isinstance(profile, dict)]
 
 
-def slugify_profile_id(value: str) -> str:
+def slugify_profile_id(value: str, fallback: str = "light") -> str:
     """Muodosta vakioitu profiili-ID."""
     slug = re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower()).strip("_")
-    return slug or "light"
+    return slug or fallback
 
 
-def available_light_profile_id(value: str, used_ids: set[str]) -> str:
-    """Choose an unused entity ID without renaming existing lights."""
-    base = slugify_profile_id(value)
+def available_profile_id(
+    value: str, used_ids: set[str], fallback: str = "light"
+) -> str:
+    """Choose a unique profile ID within a platform."""
+    base = slugify_profile_id(value, fallback)
     if base not in used_ids:
         return base
     return next(
@@ -42,32 +57,24 @@ def available_light_profile_id(value: str, used_ids: set[str]) -> str:
     )
 
 
-def _preferred_light_id(profile: dict[str, Any]) -> str:
-    existing_id = str(profile.get(PROFILE_KEY_ID, "")).strip()
-    return slugify_profile_id(existing_id or str(profile.get(PROFILE_KEY_NAME, "")))
-
-
 def ensure_profile_ids(raw_profiles: Any) -> list[dict[str, Any]]:
-    """Palauta profiilit listana ja varmista valoprofiileille pysyvä ID."""
-    profiles = normalize_profiles(raw_profiles)
-    reserved_ids = {
-        _preferred_light_id(profile)
-        for profile in get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
-    }
-    used_ids: set[str] = set()
-    normalized: list[dict[str, Any]] = []
-    for profile in profiles:
-        item = dict(profile)
-        if str(item.get(CONF_PROFILE_TYPE, "")).lower() == PROFILE_TYPE_LIGHT:
-            preferred_id = _preferred_light_id(item)
-            if preferred_id in used_ids:
-                preferred_id = available_light_profile_id(
-                    preferred_id, reserved_ids | used_ids
-                )
-            item[PROFILE_KEY_ID] = preferred_id
-            used_ids.add(preferred_id)
-        normalized.append(item)
-    return normalized
+    """Preserve assigned IDs and resolve collisions within each HA platform."""
+    profiles = [dict(p) for p in normalize_profiles(raw_profiles)]
+    for kind in (PROFILE_TYPE_LIGHT, PROFILE_TYPE_CLIMATE):
+        items = get_profiles_by_type(profiles, kind)
+        preferred = [
+            slugify_profile_id(str(p.get("id", "")).strip() or p.get("name", ""), kind)
+            for p in items
+        ]
+        reserved = set(preferred)
+        used: set[str] = set()
+        for item, preferred_id in zip(items, preferred, strict=True):
+            key = preferred_id
+            if key in used:
+                key = available_profile_id(key, reserved | used, kind)
+            item[PROFILE_KEY_ID] = key
+            used.add(key)
+    return profiles
 
 
 def get_profiles_by_type(
@@ -124,3 +131,118 @@ def light_extras(
 def light_extra_key(profile: dict[str, Any], entity: dict[str, Any]) -> str:
     """Keep the entity identity independent of display names and list order."""
     return f"light:{profile[PROFILE_KEY_ID]}:{entity['name']}"
+
+
+class SymbolTypeConflictError(ValueError):
+    """A PLC symbol has incompatible ADS types within one controller."""
+
+
+def validate_symbol_types(
+    profiles: list[dict[str, Any]],
+    variables: list[dict[str, Any]] | None = None,
+    *,
+    catalog: SymbolCatalog | None = None,
+) -> None:
+    """Require a single ADS type consistent with any known PLC declaration."""
+    signals = list(variables or [])
+    for profile in profiles:
+        for point in profile.values():
+            if isinstance(point, dict) and "name" in point and "type" in point:
+                signals.append(point)
+                if feedback := point.get(LIGHT_KEY_FEEDBACK):
+                    signals.append(feedback)
+        signals.extend(profile.get(LIGHT_ENTITIES, []))
+
+    known = index_symbols(catalog.symbols) if catalog else {}
+    types: dict[str, str] = {}
+    for signal in signals:
+        name = signal["name"]
+        kind = signal["type"].upper()
+        key = name.casefold()
+        symbol = known.get(key)
+        if symbol is not None and symbol.supported_type != kind:
+            actual = symbol.supported_type or symbol.type
+            msg = f"{symbol.name} ({actual}) is incompatible with {kind}."
+            raise SymbolTypeConflictError(msg)
+        existing = types.setdefault(key, kind)
+        if existing != kind:
+            msg = f"Conflicting PLC types for {name}: {existing} and {kind}."
+            raise SymbolTypeConflictError(msg)
+
+
+def resolve_mapping(mapping: dict[str, Any], base: str) -> dict[str, Any]:
+    """Build full ADS paths from a validated mapping and a structure path."""
+    base = vol.All(str, vol.Strip, vol.Length(min=1))(base)
+
+    def full_path(point: dict[str, Any]) -> dict[str, Any]:
+        path = point[PROFILE_KEY_NAME]
+        separator = "" if path.startswith("[") else "."
+        return {**point, PROFILE_KEY_NAME: f"{base}{separator}{path}"}
+
+    result = {}
+    for key, point in mapping.items():
+        if key == LIGHT_ENTITIES:
+            result[key] = [full_path(entity) for entity in point]
+            continue
+        if not isinstance(point, dict):
+            result[key] = point
+            continue
+        result[key] = full_path(point)
+        if LIGHT_KEY_FEEDBACK in point:
+            result[key][LIGHT_KEY_FEEDBACK] = full_path(point[LIGHT_KEY_FEEDBACK])
+    return result
+
+
+def apply_profiles(
+    kind: str,
+    validate: Callable[[dict[str, Any]], dict[str, Any]],
+    profiles: list[dict[str, Any]],
+    updates: list[dict[str, Any]],
+    variables: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate a batch atomically and preserve IDs when editing existing profiles."""
+    items = get_profiles_by_type(profiles, kind)
+    existing_ids = {profile[PROFILE_KEY_ID] for profile in items}
+    edited_ids = [
+        profile[PROFILE_KEY_ID] for profile in updates if PROFILE_KEY_ID in profile
+    ]
+    if len(edited_ids) != len(set(edited_ids)) or not set(edited_ids) <= existing_ids:
+        msg = "The profile being edited could not be found or was selected twice."
+        raise ValueError(msg)
+
+    reserved_ids = existing_ids.copy()
+    edited = set(edited_ids)
+    names = {
+        profile[PROFILE_KEY_NAME].casefold()
+        for profile in items
+        if profile[PROFILE_KEY_ID] not in edited
+    }
+    accepted = []
+    for update in updates:
+        profile = validate({**update, CONF_PROFILE_TYPE: kind})
+        name = profile[PROFILE_KEY_NAME]
+        if name.casefold() in names:
+            msg = f'A {kind} named "{name}" already exists.'
+            raise ValueError(msg)
+        names.add(name.casefold())
+        if PROFILE_KEY_ID not in profile:
+            profile[PROFILE_KEY_ID] = available_profile_id(name, reserved_ids, kind)
+            reserved_ids.add(profile[PROFILE_KEY_ID])
+        accepted.append(profile)
+
+    replacements = {
+        profile[PROFILE_KEY_ID]: profile
+        for profile in accepted
+        if profile[PROFILE_KEY_ID] in edited
+    }
+    result = [
+        replacements.get(profile.get(PROFILE_KEY_ID), profile)
+        if profile.get(CONF_PROFILE_TYPE) == kind
+        else profile
+        for profile in profiles
+    ]
+    result.extend(
+        profile for profile in accepted if profile[PROFILE_KEY_ID] not in edited
+    )
+    validate_symbol_types(result, variables)
+    return result, accepted

@@ -17,10 +17,16 @@ from homeassistant.data_entry_flow import FlowResultType, InvalidData, UnknownFl
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
+from .climate_profiles import (
+    CLIMATE_KEYS,
+    validate_climate_profile,
+    validate_climate_template,
+)
 from .const import (
     CLEAR_ROUTE_PASSWORD,
     CONF_AMS_NET_ID,
     CONF_ASYNC_READ,
+    CONF_CLIMATE_TEMPLATES,
     CONF_DEVICE_PROFILES,
     CONF_ENABLE_ROUTE,
     CONF_IP_ADDRESS,
@@ -38,20 +44,24 @@ from .const import (
     LIGHT_ENTITIES,
     PROFILE_KEY_ID,
     PROFILE_KEY_NAME,
+    PROFILE_TYPE_CLIMATE,
     PROFILE_TYPE_LIGHT,
 )
-from .entity_profiles import ensure_profile_ids, get_profiles_by_type
+from .entity_profiles import (
+    apply_profiles,
+    ensure_profile_ids,
+    get_profiles_by_type,
+    resolve_mapping,
+    validate_symbol_types,
+)
 from .helpers import effective_option, normalize_variables
 from .homekit_export import ExportError, get_homekit_export
 from .light_profiles import (
     LIGHT_MAPPING,
     LIGHT_POINT_KEYS,
     MAX_LIGHTS_PER_SAVE,
-    apply_light_profiles,
-    resolve_light_mapping,
+    validate_light_profile,
     validate_light_template,
-    validate_light_templates,
-    validate_symbol_types,
 )
 from .managed_entities import (
     configured_entities,
@@ -115,6 +125,7 @@ async def async_register_symbol_panel(hass: HomeAssistant) -> None:
         _symbols,
         _preview,
         _save_lights,
+        _save_climates,
         _save_template,
         _save_variable,
         _remove_items,
@@ -153,12 +164,18 @@ def _get_configuration(entry: ConfigEntry) -> dict[str, Any]:
     )
     templates = effective_option(entry, CONF_LIGHT_TEMPLATES, []) or []
     lights = get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
+    climates = get_profiles_by_type(profiles, PROFILE_TYPE_CLIMATE)
+    climate_templates = effective_option(entry, CONF_CLIMATE_TEMPLATES, []) or []
     variables = normalize_variables(effective_option(entry, CONF_VARIABLES, []) or [])
     revision = hashlib.sha256(
-        json.dumps([lights, variables, templates], sort_keys=True).encode()
+        json.dumps(
+            [lights, variables, templates, climates, climate_templates], sort_keys=True
+        ).encode()
     ).hexdigest()
     return {
         "lights": lights,
+        "climates": climates,
+        "climate_templates": climate_templates,
         "variables": variables,
         "templates": templates,
         "revision": revision,
@@ -387,7 +404,7 @@ async def _preview(
     )
 
 
-_LIGHT_DRAFT = vol.Schema(
+_PROFILE_DRAFT = vol.Schema(
     {
         vol.Optional("id"): str,
         vol.Required("name"): str,
@@ -404,7 +421,7 @@ _LIGHT_DRAFT = vol.Schema(
         vol.Required("revision"): str,
         vol.Optional("template"): str,
         vol.Required("lights"): vol.All(
-            [_LIGHT_DRAFT], vol.Length(min=1, max=MAX_LIGHTS_PER_SAVE)
+            [_PROFILE_DRAFT], vol.Length(min=1, max=MAX_LIGHTS_PER_SAVE)
         ),
     }
 )
@@ -413,29 +430,61 @@ _LIGHT_DRAFT = vol.Schema(
 async def _save_lights(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
+    _save_profiles(hass, connection, msg, PROFILE_TYPE_LIGHT)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{_PREFIX}/save_climates",
+        **_ENTRY,
+        vol.Required("revision"): str,
+        vol.Optional("template"): str,
+        vol.Required("climates"): vol.All(
+            [_PROFILE_DRAFT], vol.Length(min=1, max=MAX_LIGHTS_PER_SAVE)
+        ),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _save_climates(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    _save_profiles(hass, connection, msg, PROFILE_TYPE_CLIMATE)
+
+
+def _save_profiles(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    kind: str,
+) -> None:
+    climate = kind == PROFILE_TYPE_CLIMATE
     entry = _entry(hass, msg["entry_id"])
     configuration = _get_configuration(entry)
     _check_revision(configuration, msg)
     templates = {
         item[PROFILE_KEY_NAME]: item[LIGHT_MAPPING]
-        for item in configuration["templates"]
+        for item in configuration["climate_templates" if climate else "templates"]
     }
     try:
         updates = []
-        for draft in msg["lights"]:
+        for draft in msg["climates" if climate else "lights"]:
             fields = {}
             if "base" in draft:
-                fields = resolve_light_mapping(
-                    templates[msg["template"]], draft["base"]
-                )
+                fields = resolve_mapping(templates[msg["template"]], draft["base"])
             if LIGHT_MAPPING in draft:
                 supplied = draft[LIGHT_MAPPING]
-                supplied = vol.Schema(
-                    {
-                        **{key: vol.Any(dict, None) for key in LIGHT_POINT_KEYS},
-                        LIGHT_ENTITIES: vol.Any(list, None),
-                    }
-                )(supplied)
+                if climate:
+                    supplied = vol.Schema(
+                        {key: vol.Any(dict, str, None) for key in CLIMATE_KEYS}
+                    )(supplied)
+                else:
+                    supplied = vol.Schema(
+                        {
+                            **{key: vol.Any(dict, None) for key in LIGHT_POINT_KEYS},
+                            LIGHT_ENTITIES: vol.Any(list, None),
+                        }
+                    )(supplied)
                 fields = {**fields, **supplied}
                 fields = {
                     key: value for key, value in fields.items() if value is not None
@@ -447,14 +496,16 @@ async def _save_lights(
         current = ensure_profile_ids(
             effective_option(entry, CONF_DEVICE_PROFILES, []) or []
         )
-        profiles, saved = apply_light_profiles(
-            current, updates, configuration["variables"]
+        profiles, saved = apply_profiles(
+            kind,
+            validate_climate_profile if climate else validate_light_profile,
+            current,
+            updates,
+            configuration["variables"],
         )
         validate_symbol_types(saved, catalog=_cached_catalog(hass, entry))
     except KeyError:
-        connection.send_error(
-            msg["id"], "invalid_mapping", "Select a saved light template."
-        )
+        connection.send_error(msg["id"], "invalid_mapping", "Select a saved template.")
         return
     except (ValueError, TypeError, OverflowError, vol.Invalid) as err:
         connection.send_error(msg["id"], "invalid_mapping", str(err))
@@ -475,6 +526,9 @@ async def _save_lights(
         vol.Optional("original_name"): str,
         vol.Optional("base"): str,
         vol.Required("template"): dict,
+        vol.Optional("profile_type", default=PROFILE_TYPE_LIGHT): vol.In(
+            (PROFILE_TYPE_LIGHT, PROFILE_TYPE_CLIMATE)
+        ),
     }
 )
 @websocket_api.require_admin
@@ -485,33 +539,39 @@ async def _save_template(
     entry = _entry(hass, msg["entry_id"])
     configuration = _get_configuration(entry)
     _check_revision(configuration, msg)
-    templates = {item[PROFILE_KEY_NAME]: item for item in configuration["templates"]}
+    climate = msg["profile_type"] == PROFILE_TYPE_CLIMATE
+    key = CONF_CLIMATE_TEMPLATES if climate else CONF_LIGHT_TEMPLATES
+    collection = configuration["climate_templates" if climate else "templates"]
+    templates = {item[PROFILE_KEY_NAME]: item for item in collection}
     try:
         if (original := msg.get("original_name")) is not None:
             del templates[original]
-        template = validate_light_template(msg["template"])
+        validator = validate_climate_template if climate else validate_light_template
+        template = validator(msg["template"])
         if base := msg.get("base", "").strip():
-            sample = resolve_light_mapping(template[LIGHT_MAPPING], base)
+            sample = resolve_mapping(template[LIGHT_MAPPING], base)
             validate_symbol_types([sample], catalog=_cached_catalog(hass, entry))
-        if template[PROFILE_KEY_NAME] in templates:
+        if template[PROFILE_KEY_NAME].casefold() in {
+            name.casefold() for name in templates
+        }:
             connection.send_error(
                 msg["id"],
                 "invalid_mapping",
-                "A light template with that name already exists.",
+                "A template with that name already exists.",
             )
             return
         templates[template[PROFILE_KEY_NAME]] = template
-        templates = validate_light_templates(list(templates.values()))
+        templates = list(templates.values())
     except KeyError:
         connection.send_error(
-            msg["id"], "invalid_mapping", "The light template was not found."
+            msg["id"], "invalid_mapping", "The template was not found."
         )
         return
     except (ValueError, TypeError, OverflowError, vol.Invalid) as err:
         connection.send_error(msg["id"], "invalid_mapping", str(err))
         return
     hass.config_entries.async_update_entry(
-        entry, options={**entry.options, CONF_LIGHT_TEMPLATES: templates}
+        entry, options={**entry.options, key: templates}
     )
     connection.send_result(msg["id"], _configuration_payload(hass, entry))
 
@@ -561,7 +621,9 @@ async def _save_variable(
             if previous
             else [*variables, variable]
         )
-        validate_symbol_types(configuration["lights"], rows)
+        validate_symbol_types(
+            [*configuration["lights"], *configuration["climates"]], rows
+        )
     except (ValueError, TypeError, OverflowError, vol.Invalid) as err:
         connection.send_error(msg["id"], "invalid_variable", str(err))
         return
@@ -578,7 +640,9 @@ async def _save_variable(
 
 _REMOVAL = vol.Schema(
     {
-        vol.Required("kind"): vol.In(("light", "variable", "template")),
+        vol.Required("kind"): vol.In(
+            ("light", "climate", "variable", "template", "climate_template")
+        ),
         vol.Required("id"): str,
     }
 )
@@ -606,26 +670,39 @@ async def _remove_items(
     targets = {(item["kind"], item["id"]) for item in msg["items"]}
     templates = configuration["templates"]
     available = {*rows, *(("template", item[PROFILE_KEY_NAME]) for item in templates)}
+    available.update(
+        ("climate_template", item["name"])
+        for item in configuration["climate_templates"]
+    )
     if not targets <= available:
         error = "One or more selected items no longer exist."
         raise HomeAssistantError(error)
 
     options = dict(entry.options)
-    if any(kind == "light" for kind, _ in targets):
+    if any(kind in ("light", "climate") for kind, _ in targets):
         profiles = ensure_profile_ids(
             effective_option(entry, CONF_DEVICE_PROFILES, []) or []
         )
         options[CONF_DEVICE_PROFILES] = [
             profile
             for profile in profiles
-            if str(profile.get(CONF_PROFILE_TYPE, "")).lower() != PROFILE_TYPE_LIGHT
-            or ("light", profile.get(PROFILE_KEY_ID)) not in targets
+            if (
+                str(profile.get(CONF_PROFILE_TYPE, "")).lower(),
+                profile.get(PROFILE_KEY_ID),
+            )
+            not in targets
         ]
     if any(kind == "variable" for kind, _ in targets):
         options[CONF_VARIABLES] = [
             item
             for item in configuration["variables"]
             if ("variable", item["name"]) not in targets
+        ]
+    if any(kind == "climate_template" for kind, _ in targets):
+        options[CONF_CLIMATE_TEMPLATES] = [
+            item
+            for item in configuration["climate_templates"]
+            if ("climate_template", item["name"]) not in targets
         ]
     if any(kind == "template" for kind, _ in targets):
         options[CONF_LIGHT_TEMPLATES] = [

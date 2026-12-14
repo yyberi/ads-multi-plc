@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import contextlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
+from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .climate_profiles import MEASUREMENTS, TEMPERATURES, measurement_key, reading
 from .const import (
     ATTR_ACTIVE_ASYNC_SUBSCRIPTIONS,
     ATTR_ADS_PORT,
@@ -26,8 +28,9 @@ from .const import (
     ATTR_VAR_NAME,
     ATTR_VAR_TYPE,
     DOMAIN,
+    PROFILE_TYPE_CLIMATE,
 )
-from .entity_profiles import light_extra_key, light_extras
+from .entity_profiles import get_profiles_by_type, light_extra_key, light_extras
 from .helpers import entity_unique_id
 from .variable_metadata import VARIABLE_DEVICE_CLASSES
 
@@ -79,6 +82,14 @@ async def async_setup_entry(
         for profile, variable in light_extras(data.get("device_profiles", []), "sensor")
     )
     entities.extend(
+        AdsRoomSensor(coordinator, entry.entry_id, room, role, hass.config.language)
+        for room in get_profiles_by_type(
+            data.get("device_profiles", []), PROFILE_TYPE_CLIMATE
+        )
+        for role in MEASUREMENTS
+        if role in room
+    )
+    entities.extend(
         [
             AdsPlcPyadsVersionSensor(coordinator, entry, device_info, data),
             AdsPlcCurrentIpSensor(coordinator, entry, device_info, data),
@@ -86,6 +97,47 @@ async def async_setup_entry(
         ]
     )
     async_add_entities(entities)
+
+
+class AdsRoomSensor(CoordinatorEntity, SensorEntity):
+    """Expose each room measurement independently for charts and automations."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _labels: ClassVar = {
+        "wall": ("Wall temperature", "Seinälämpötila"),
+        "floor": ("Floor temperature", "Lattialämpötila"),
+        "humidity": ("Humidity", "Ilmankosteus"),
+        "output": ("Controller output", "Säätimen lähtö"),
+    }
+
+    def __init__(
+        self,
+        coordinator: AdsPlcCoordinator,
+        entry_id: str,
+        room: dict[str, Any],
+        role: str,
+        language: str,
+    ) -> None:
+        """Bind the measurement to its room and role."""
+        super().__init__(coordinator)
+        self._point = room[role]
+        self._attr_unique_id = entity_unique_id(
+            entry_id, measurement_key(room, role), "sensor"
+        )
+        label = self._labels[role][1 if language == "fi" else 0]
+        self._attr_name = f"{room['name']} {label}"
+        if role in TEMPERATURES:
+            self._attr_device_class = SensorDeviceClass.TEMPERATURE
+            self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+        else:
+            self._attr_native_unit_of_measurement = PERCENTAGE
+            if role == "humidity":
+                self._attr_device_class = SensorDeviceClass.HUMIDITY
+
+    @property
+    def native_value(self) -> float | None:
+        """Share the exact sample used by the thermostat."""
+        return reading(self.coordinator.data, self._point)
 
 
 class AdsPlcSensor(CoordinatorEntity, SensorEntity):

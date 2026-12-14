@@ -23,7 +23,7 @@ from custom_components.ads_multi.light_profiles import validate_light_profile
 from custom_components.ads_multi.settings import async_import_settings_from_yaml
 
 
-class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
+class AdsDeviceTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         hass = self.hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
         loader.async_setup(hass)
@@ -38,6 +38,8 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
             {item.name for item in path.iterdir()},
         )
         hass.config.components.add(DOMAIN)
+        if hasattr(device_registry, "async_setup"):
+            device_registry.async_setup(hass)
         await device_registry.async_load(hass)
         await entity_registry.async_load(hass)
         hass.config_entries = config_entries.ConfigEntries(hass, {})
@@ -116,6 +118,8 @@ class LightDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(yaml.safe_load(path.read_text()), sorted(selected))
         return path
 
+
+class LightDeviceTests(AdsDeviceTestCase):
     async def test_options_remove_variable_revokes_homekit_even_after_readding(self):
         switch = {
             "name": "on",

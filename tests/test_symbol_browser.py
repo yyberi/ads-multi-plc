@@ -1294,6 +1294,48 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["templates"], [])
         self.assertEqual(updated["lights"], configuration["lights"])
 
+    async def test_room_templates_batch_edit_and_yaml(self):
+        original = await self.send("configuration")
+        saved = await self.send(
+            "save_template", revision=original["revision"], profile_type="climate",
+            template={"name": "Room", "mapping": {
+                "wall": {"name": "wall"}, "floor": {"name": "floor"},
+                "target": {"name": "cmd", "feedback": {"name": "actual"}},
+                "mode": {"name": "mode", "values": {"heat": 1, "cool": 2}},
+            }},
+        )
+        with self.assertRaisesRegex(HomeAssistantError, "configuration changed"):
+            await self.send("save_climates", revision=original["revision"],
+                            climates=[{"name": "Room"}])
+        rooms = await self.send(
+            "save_climates", revision=saved["revision"], template="Room",
+            climates=[{"name": "Bedroom", "base": "Rooms[1]"},
+                      {"name": "Bath", "base": "Rooms[2]",
+                       "mapping": {"wall": None, "primary": "floor", "mode": None}}],
+        )
+        bedroom, bath = rooms["climates"]
+        self.assertEqual(bedroom["target"]["feedback"]["name"], "Rooms[1].actual")
+        self.assertEqual(bath["floor"]["name"], "Rooms[2].floor")
+        self.assertEqual(bath["fixed_mode"], "heat")
+        self.assertEqual(rooms["entities"][0]["platforms"], ("climate", "sensor", "sensor"))
+        restored = _validate_import_payload(_entry_to_export_payload(self.entry))
+        self.assertEqual(restored["device_profiles"], rooms["climates"])
+        self.assertEqual(restored["climate_templates"], rooms["climate_templates"])
+        with self.assertRaisesRegex(HomeAssistantError, "Conflicting PLC types"):
+            await self.send("save_variable", revision=rooms["revision"],
+                            variable={"name": "Rooms[1].wall", "type": "INT"})
+        changed = await self.send("save_climates", revision=rooms["revision"], climates=[{
+            "name": "Suite", "id": bedroom["id"], "mapping": {
+                "wall": {"name": "New.wall"}, "target": {"name": "New.target"},
+            }}])
+        self.assertEqual(changed["climates"][0]["id"], bedroom["id"])
+        result = await self.send("remove_items", revision=changed["revision"], items=[
+            {"kind": "climate", "id": bedroom["id"]},
+            {"kind": "climate_template", "id": "Room"},
+        ])
+        self.assertEqual(result["climates"], [bath])
+        self.assertEqual(result["climate_templates"], [])
+
     async def test_template_batch_and_feedback_survive_yaml_and_keep_entity_ids(self):
         original = await self.send("configuration")
         configuration = await self.send(

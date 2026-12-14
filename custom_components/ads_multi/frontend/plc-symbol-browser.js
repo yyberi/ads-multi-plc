@@ -1,3 +1,4 @@
+import { cleanRoom, resolveRoom, roomFields, roomMapping } from "./climate.js";
 import { homekitView } from "./homekit.js";
 import { strings } from "./strings.js";
 import { SymbolTree } from "./symbol-tree.js";
@@ -27,6 +28,7 @@ function fullPath(base, name) {
 }
 
 function resolveMapping(mapping, base) {
+  if (mapping.target) return resolveRoom(mapping, (name) => fullPath(base, name));
   const resolve = (point) => ({ ...point, name: fullPath(base, point.name) });
   const result = {};
   for (const role of ROLES) {
@@ -559,6 +561,7 @@ class AdsMultiManager extends HTMLElement {
     this.deleteSelected = button(this.t("deleteSelected"), () => this.confirmRemove([...this.selected.values()]), { disabled: true }, "delete-outline");
     const actions = element("div", { class: "actions" },
       button(this.t("addEntity"), () => this.chooseEntityType(), { class: "primary" }, "plus"),
+      button(this.t("batchRooms"), () => this.openEditor("batch", {}, "", true), {}, "home-thermometer-outline"),
       button(this.t("batch"), () => this.openEditor("batch"), {}, "layers-outline"),
       button(this.t("import"), () => this.openYaml("import"), {}, "upload"),
       this.deleteSelected);
@@ -620,8 +623,8 @@ class AdsMultiManager extends HTMLElement {
       element("td", {}, element("strong", {}, row.name), element("small", { class: "path" }, row.path)),
       element("td", {}, platforms), element("td", {}, index), element("td", {}, status),
       element("td", {}, element("div", { class: "row-actions" },
-        button(this.t("edit"), () => this.openEditor(row.kind, row.kind === "light"
-          ? this.configuration.lights.find(({ id }) => id === row.id)
+        button(this.t("edit"), () => this.openEditor(row.kind, row.kind !== "variable"
+          ? this.configuration[row.kind === "climate" ? "climates" : "lights"].find(({ id }) => id === row.id)
           : this.configuration.variables.find(({ name }) => name === row.id)), { class: "small" }),
         button(this.t("delete"), () => this.confirmRemove([row]), { class: "small danger" }))));
   }
@@ -660,25 +663,37 @@ class AdsMultiManager extends HTMLElement {
   }
 
   renderTemplates() {
-    const templateList = this.configuration.templates;
+    const rows = [];
+    for (const climate of [false, true]) {
+      const templates = climate ? this.configuration.climate_templates || [] : this.configuration.templates;
+      for (const template of templates) {
+        const paths = Object.values(template.mapping).flat().map((point) => point.name).filter(Boolean);
+        rows.push(element("li", {},
+          element("div", {}, element("strong", {}, template.name),
+            element("small", { class: "path" }, [this.t(climate ? "climate" : "light"), ...paths].join(" · "))),
+          button(this.t("edit"), () => this.openEditor("template", template, "", climate), { class: "small" }),
+          button(this.t("delete"), () => this.confirmRemove([{
+            kind: climate ? "climate_template" : "template", id: template.name, name: template.name,
+          }]), { class: "small danger" })));
+      }
+    }
     return element("section", {},
-      element("div", { class: "actions" }, button(this.t("newTemplate"), () => this.openEditor("template"), { class: "primary" }, "plus")),
-      templateList.length ? element("ul", { class: "template-list" }, templateList.map((template) => element("li", {},
-        element("div", {}, element("strong", {}, template.name),
-          element("small", { class: "path" }, Object.values(template.mapping).flat().map((field) => field.name).join(" · "))),
-        button(this.t("edit"), () => this.openEditor("template", template), { class: "small" }),
-        button(this.t("delete"), () => this.confirmRemove([{ kind: "template", id: template.name, name: template.name }]), { class: "small danger" }))))
-        : element("p", { class: "hint" }, this.t("noTemplates")));
+      element("div", { class: "actions" },
+        button(this.t("newTemplate"), () => this.openEditor("template"), { class: "primary" }, "plus"),
+        button(this.t("roomTemplate"), () => this.openEditor("template", {}, "", true), {}, "plus")),
+      rows.length ? element("ul", { class: "template-list" }, rows) : element("p", { class: "hint" }, this.t("noTemplates")));
   }
 
   chooseEntityType() {
     this.showDialog(this.t("addEntity"), element("div", { class: "actions" },
       button(this.t("light"), () => { this.dialog.close(); this.openEditor("light"); }, { class: "primary" }, "lightbulb-outline"),
+      button(this.t("climate"), () => { this.dialog.close(); this.openEditor("climate"); }, {}, "home-thermometer-outline"),
       button(this.t("variable"), () => { this.dialog.close(); this.openEditor("variable"); }, {}, "variable")));
   }
 
-  openEditor(mode, profile = {}, base = "") {
-    this.editor = { ...makeEditor(mode, profile), base };
+  openEditor(mode, profile = {}, base = "", climate = mode === "climate") {
+    this.editor = { ...makeEditor(mode, profile), base, climate };
+    if (mode === "climate") this.editor.mapping = roomMapping(profile);
     if (mode === "template") {
       this.editor.original = profile.name;
       this.editor.mapping = structuredClone(profile.mapping || {});
@@ -694,27 +709,31 @@ class AdsMultiManager extends HTMLElement {
 
   renderEditor() {
     const mode = this.editor.mode;
-    const title = { light: "light", variable: "variable", template: "template", batch: "batch" }[mode];
+    const title = this.editor.climate ? { climate: "climate", template: "roomTemplate", batch: "batchRooms" }[mode] : { light: "light", variable: "variable", template: "template", batch: "batch" }[mode];
     const form = element("form", { onsubmit: (event) => { event.preventDefault(); this.save(); } });
-    if (mode === "light") this.renderLight(form);
+    if (mode === "light" || mode === "climate") this.renderProfile(form);
     if (mode === "variable") this.renderVariable(form);
     if (mode === "template") this.renderTemplate(form);
     if (mode === "batch") this.renderBatch(form);
     form.append(element("div", { class: "form-actions" },
       button(this.t("cancel"), () => { this.editor = null; this.render(); }, { disabled: this.busy }),
       element("button", { type: "submit", class: "primary", disabled: this.busy || (mode === "batch" && !this.editor.items.length) },
-        this.t(mode === "batch" ? "createLights" : "save"))));
+        this.t(mode === "batch" ? (this.editor.climate ? "createRooms" : "createLights") : "save"))));
     return element("section", { class: "card editor" }, element("h2", {}, this.t(title)), form);
+  }
+
+  get currentTemplates() {
+    return this.editor.climate ? this.configuration.climate_templates || [] : this.configuration.templates;
   }
 
   templateSelect(value, onChange) {
     return field(this.t("template"), select(value, [
-      ["", this.t("selectTemplate")], ...this.configuration.templates.map(({ name }) => [name, name]),
+      ["", this.t("selectTemplate")], ...this.currentTemplates.map(({ name }) => [name, name]),
     ], onChange, this.t("template")));
   }
 
   template(name) {
-    return this.configuration.templates.find((item) => item.name === name);
+    return this.currentTemplates.find((item) => item.name === name);
   }
 
   withPicker(label, input, options, enabled = true) {
@@ -725,14 +744,14 @@ class AdsMultiManager extends HTMLElement {
   }
 
   structureField(label, onChange) {
-    return this.withPicker(label, text(this.editor.base, onChange, { placeholder: "GVL_HA.Lights[1]" }),
+    return this.withPicker(label, text(this.editor.base, onChange, { placeholder: this.editor.climate ? "GVL_HA.Rooms[1]" : "GVL_HA.Lights[1]" }),
       { choosePath: true, onPick: () => this.render() });
   }
 
-  renderLight(form) {
+  renderProfile(form) {
     const editor = this.editor;
-    form.append(field(this.t("lightName"), text(editor.name, (name) => { editor.name = name; }, { required: true })));
-    if (this.configuration.templates.length) {
+    form.append(field(this.t(editor.climate ? "roomName" : "lightName"), text(editor.name, (name) => { editor.name = name; }, { required: true })));
+    if (this.currentTemplates.length) {
       const fill = button(this.t("fill"), () => {
         const template = this.template(editor.template);
         if (!template || !editor.base.trim()) return;
@@ -838,6 +857,12 @@ class AdsMultiManager extends HTMLElement {
   renderTemplate(form) {
     const editor = this.editor;
     const fields = this.mappingFields(editor.mapping, { relative: true });
+    if (editor.climate) {
+      form.append(field(this.t("templateName"), text(editor.name, (name) => { editor.name = name; }, { required: true })),
+        this.structureField(this.t("samplePath"), (base) => { editor.base = base; }),
+        element("p", { class: "hint" }, this.t("relativeHelp")), fields);
+      return;
+    }
     const hasMapping = () => {
       const { entities, on_off, brightness, color_temp } = editor.mapping;
       return Boolean(entities.length || on_off.name || on_off.feedback.name ||
@@ -864,7 +889,7 @@ class AdsMultiManager extends HTMLElement {
       return;
     }
     const suffix = path.match(/\[([^\]]+)\]$/)?.[1] || path.split(".").at(-1);
-    editor.items.push({ path, name: this.t("light") + " " + suffix });
+    editor.items.push({ path, name: this.t(editor.climate ? "room" : "light") + " " + suffix });
   }
 
   renderBatch(form) {
@@ -872,7 +897,7 @@ class AdsMultiManager extends HTMLElement {
     const template = this.template(editor.template);
     form.append(this.templateSelect(editor.template, (name) => { editor.template = name; this.render(); }),
       element("p", { class: "hint" }, this.t("batchHelp")));
-    const path = text(editor.base, (value) => { editor.base = value; }, { placeholder: "GVL_HA.Lights[1]", "aria-label": this.t("basePath") });
+    const path = text(editor.base, (value) => { editor.base = value; }, { placeholder: this.editor.climate ? "GVL_HA.Rooms[1]" : "GVL_HA.Lights[1]", "aria-label": this.t("basePath") });
     form.append(element("div", { class: "inline" }, path,
       button(this.t("browse"), () => this.pickSymbol({
         choosePath: true,
@@ -894,7 +919,7 @@ class AdsMultiManager extends HTMLElement {
           editor.items = editor.items.filter((draft) => draft !== item);
           this.render();
         }, { class: "small" }, "close"),
-        field(this.t("lightName"), text(item.name, (name) => { item.name = name; }, { required: true })));
+        field(this.t(editor.climate ? "roomName" : "lightName"), text(item.name, (name) => { item.name = name; }, { required: true })));
       if (item.override) {
         row.append(this.mappingFields(item.override), button(this.t("resetMapping"), () => {
           delete item.override;
@@ -911,6 +936,7 @@ class AdsMultiManager extends HTMLElement {
   }
 
   mappingFields(mapping, { relative = false } = {}) {
+    if (this.editor.climate) return roomFields(this, mapping, relative);
     const group = element("fieldset", {}, element("legend", {}, this.t("mapping")));
     mapping.on_off ||= {};
     group.append(this.lightPoint("on_off", mapping.on_off, relative));
@@ -1043,6 +1069,7 @@ class AdsMultiManager extends HTMLElement {
   }
 
   cleanMapping(mapping, override = false) {
+    if (this.editor.climate) return cleanRoom(this, mapping, this.editor.mode === "template" ? this.editor.base.trim() : "", override);
     const result = {};
     for (const role of ROLES) {
       const point = mapping[role];
@@ -1099,12 +1126,23 @@ class AdsMultiManager extends HTMLElement {
         void this.mutate("save_variable", { original_name: editor.original, variable: editor.variable });
       } else if (editor.mode === "template") {
         void this.mutate("save_template", {
+          ...(editor.climate ? { profile_type: "climate" } : {}),
           original_name: editor.original, base: editor.base.trim(),
           template: { name: editor.name, mapping: this.cleanMapping(editor.mapping) },
         });
       } else if (editor.mode === "batch") {
         const template = this.template(editor.template);
         if (!template) throw new Error(this.t("selectTemplate"));
+        if (editor.climate) {
+          const climates = editor.items.map((item) => {
+            const room = { name: item.name, base: item.path };
+            if (item.override) room.mapping = this.cleanMapping(item.override, true);
+            else cleanRoom(this, template.mapping, item.path);
+            return room;
+          });
+          void this.mutate("save_climates", { template: editor.template, climates });
+          return;
+        }
         const lights = editor.items.map((item) => {
           const light = { name: item.name, base: item.path };
           if (item.override) light.mapping = this.cleanMapping(item.override, true);
@@ -1112,6 +1150,8 @@ class AdsMultiManager extends HTMLElement {
           return light;
         });
         void this.mutate("save_lights", { template: editor.template, lights });
+      } else if (editor.climate) {
+        void this.mutate("save_climates", { climates: [{ name: editor.name, id: editor.id, mapping: this.cleanMapping(editor.mapping) }] });
       } else {
         void this.mutate("save_lights", { lights: [{ name: editor.name, id: editor.id, mapping: this.cleanMapping(editor.mapping) }] });
       }
@@ -1122,7 +1162,7 @@ class AdsMultiManager extends HTMLElement {
 
   confirmRemove(rows) {
     if (!rows.length || this.busy) return;
-    const caption = rows.every(({ kind }) => kind === "template") ? "deleteTemplateHelp" : "deleteEntityHelp";
+    const caption = rows.every(({ kind }) => kind.endsWith("template")) ? "deleteTemplateHelp" : "deleteEntityHelp";
     this.showDialog(this.t("confirmDelete"), element("div", {},
       element("p", { class: "hint" }, this.t(caption)),
       element("ul", { class: "confirm-list" }, rows.map((row) => element("li", {}, row.name))),

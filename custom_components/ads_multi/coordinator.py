@@ -17,8 +17,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .ads_connection import ads_type, validate_ads_write
-from .const import CONF_ASYNC_READ, PROFILE_TYPE_LIGHT
-from .entity_profiles import collect_profile_points, get_profiles_by_type, light_extras
+from .const import CONF_ASYNC_READ
+from .entity_profiles import collect_profile_points, light_extras
 from .symbols import MAX_PREVIEW_SYMBOLS, SymbolCatalog, read_symbol_catalog
 
 if TYPE_CHECKING:
@@ -455,13 +455,6 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
     ) -> list[dict[str, Any]]:
         """Yhdistä luettavat pointit ja merkkaa luentatapa."""
         points_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        light_profile_point_keys = {
-            (point["name"], point["type"])
-            for point in collect_profile_points(
-                get_profiles_by_type(device_profiles, PROFILE_TYPE_LIGHT)
-            )
-        }
-
         sensors = [entity for _, entity in light_extras(device_profiles, "sensor")]
         for var in [*variables, *sensors]:
             name = str(var.get("name", ""))
@@ -483,17 +476,8 @@ class AdsPlcCoordinator(DataUpdateCoordinator):
 
         for point in collect_profile_points(device_profiles):
             key = (point["name"], point["type"])
-            profile_async = key in light_profile_point_keys
-            if key in points_by_key:
-                points_by_key[key][CONF_ASYNC_READ] = (
-                    points_by_key[key][CONF_ASYNC_READ] or profile_async
-                )
-            else:
-                points_by_key[key] = {
-                    "name": point["name"],
-                    "type": point["type"],
-                    CONF_ASYNC_READ: profile_async,
-                }
+            # Subscribe to profile feedback and room measurements.
+            points_by_key[key] = {"name": key[0], "type": key[1], CONF_ASYNC_READ: True}
 
         return list(points_by_key.values())
 

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import voluptuous as vol
 
@@ -16,18 +15,13 @@ from .const import (
     LIGHT_KEY_FEEDBACK,
     LIGHT_KEY_ON_OFF,
     LIGHT_RGB_KEYS,
-    PROFILE_KEY_ID,
     PROFILE_KEY_MAX,
     PROFILE_KEY_MIN,
     PROFILE_KEY_NAME,
     PROFILE_KEY_TYPE,
     PROFILE_TYPE_LIGHT,
 )
-from .entity_profiles import available_light_profile_id, get_profiles_by_type
-from .symbols import index_symbols
-
-if TYPE_CHECKING:
-    from .symbols import SymbolCatalog
+from .entity_profiles import RELATIVE_PATH, validate_symbol_types
 
 LIGHT_POINT_KEYS = (
     LIGHT_KEY_ON_OFF,
@@ -43,9 +37,6 @@ LIGHT_RANGES = {
 LIGHT_MAPPING = "mapping"
 MAX_LIGHTS_PER_SAVE = 100
 _TEXT = vol.All(str, vol.Strip, vol.Length(min=1))
-_RELATIVE_PATH = re.compile(
-    r"(?:[^.\[\]/\s]+|\[-?\d+(?:,-?\d+)*\])(?:\.[^.\[\]/\s]+|\[-?\d+(?:,-?\d+)*\])*"
-)
 
 
 def _validate_point(section: dict[str, Any], key: str) -> dict[str, Any]:
@@ -116,43 +107,6 @@ class InvalidRGBError(ValueError):
     """The RGB controls are incomplete or reuse another command symbol."""
 
 
-class SymbolTypeConflictError(ValueError):
-    """A PLC symbol has incompatible ADS types within one controller."""
-
-
-def validate_symbol_types(
-    profiles: list[dict[str, Any]],
-    variables: list[dict[str, Any]] | None = None,
-    *,
-    catalog: SymbolCatalog | None = None,
-) -> None:
-    """Require a single ADS type consistent with any known PLC declaration."""
-    signals = list(variables or [])
-    for profile in profiles:
-        for key in LIGHT_POINT_KEYS:
-            if point := profile.get(key):
-                signals.append(point)
-                if feedback := point.get(LIGHT_KEY_FEEDBACK):
-                    signals.append(feedback)
-        signals.extend(profile.get(LIGHT_ENTITIES, []))
-
-    known = index_symbols(catalog.symbols) if catalog else {}
-    types: dict[str, str] = {}
-    for signal in signals:
-        name = signal["name"]
-        kind = signal["type"].upper()
-        key = name.casefold()
-        symbol = known.get(key)
-        if symbol is not None and symbol.supported_type != kind:
-            actual = symbol.supported_type or symbol.type
-            msg = f"{symbol.name} ({actual}) is incompatible with {kind}."
-            raise SymbolTypeConflictError(msg)
-        existing = types.setdefault(key, kind)
-        if existing != kind:
-            msg = f"Conflicting PLC types for {name}: {existing} and {kind}."
-            raise SymbolTypeConflictError(msg)
-
-
 def _validate_mapping(mapping: dict[str, Any]) -> dict[str, Any]:
     rgb = set(LIGHT_RGB_KEYS).intersection(mapping)
     if rgb and len(rgb) != len(LIGHT_RGB_KEYS):
@@ -217,7 +171,7 @@ def validate_light_template(template: dict[str, Any]) -> dict[str, Any]:
     points = [mapping[key] for key in LIGHT_POINT_KEYS if key in mapping]
     for point in [*points, *mapping.get(LIGHT_ENTITIES, [])]:
         for signal in (point, point.get(LIGHT_KEY_FEEDBACK, point)):
-            if not _RELATIVE_PATH.fullmatch(signal[PROFILE_KEY_NAME]):
+            if not RELATIVE_PATH.fullmatch(signal[PROFILE_KEY_NAME]):
                 msg = f"Invalid relative symbol path: {signal[PROFILE_KEY_NAME]}"
                 raise ValueError(msg)
     return {**item, LIGHT_MAPPING: mapping}
@@ -230,78 +184,3 @@ def validate_light_templates(templates: list[dict[str, Any]]) -> list[dict[str, 
         msg = "Light template names must be unique."
         raise ValueError(msg)
     return result
-
-
-def resolve_light_mapping(mapping: dict[str, Any], base: str) -> dict[str, Any]:
-    """Build full ADS paths from a validated mapping and a structure path."""
-    base = _TEXT(base)
-
-    def full_path(point: dict[str, Any]) -> dict[str, Any]:
-        path = point[PROFILE_KEY_NAME]
-        separator = "" if path.startswith("[") else "."
-        return {**point, PROFILE_KEY_NAME: f"{base}{separator}{path}"}
-
-    result = {}
-    for key, point in mapping.items():
-        if key == LIGHT_ENTITIES:
-            result[key] = [full_path(entity) for entity in point]
-            continue
-        result[key] = full_path(point)
-        if LIGHT_KEY_FEEDBACK in point:
-            result[key][LIGHT_KEY_FEEDBACK] = full_path(point[LIGHT_KEY_FEEDBACK])
-    return result
-
-
-def apply_light_profiles(
-    profiles: list[dict[str, Any]],
-    updates: list[dict[str, Any]],
-    variables: list[dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Validate a batch atomically and preserve IDs when editing existing lights."""
-    lights = get_profiles_by_type(profiles, PROFILE_TYPE_LIGHT)
-    existing_ids = {profile[PROFILE_KEY_ID] for profile in lights}
-    edited_ids = [
-        profile[PROFILE_KEY_ID] for profile in updates if PROFILE_KEY_ID in profile
-    ]
-    if len(edited_ids) != len(set(edited_ids)) or not set(edited_ids) <= existing_ids:
-        msg = "A light being edited could not be found or was selected twice."
-        raise ValueError(msg)
-
-    reserved_ids = existing_ids.copy()
-    edited = set(edited_ids)
-    names = {
-        profile[PROFILE_KEY_NAME].casefold()
-        for profile in lights
-        if profile[PROFILE_KEY_ID] not in edited
-    }
-    accepted = []
-    for update in updates:
-        profile = validate_light_profile(
-            {**update, CONF_PROFILE_TYPE: PROFILE_TYPE_LIGHT}
-        )
-        name = profile[PROFILE_KEY_NAME]
-        if name.casefold() in names:
-            msg = f'A light named "{name}" already exists.'
-            raise ValueError(msg)
-        names.add(name.casefold())
-        if PROFILE_KEY_ID not in profile:
-            profile[PROFILE_KEY_ID] = available_light_profile_id(name, reserved_ids)
-            reserved_ids.add(profile[PROFILE_KEY_ID])
-        accepted.append(profile)
-
-    replacements = {
-        profile[PROFILE_KEY_ID]: profile
-        for profile in accepted
-        if profile[PROFILE_KEY_ID] in edited
-    }
-    result = [
-        replacements.get(profile.get(PROFILE_KEY_ID), profile)
-        if profile.get(CONF_PROFILE_TYPE) == PROFILE_TYPE_LIGHT
-        else profile
-        for profile in profiles
-    ]
-    result.extend(
-        profile for profile in accepted if profile[PROFILE_KEY_ID] not in edited
-    )
-    validate_symbol_types(result, variables)
-    return result, accepted

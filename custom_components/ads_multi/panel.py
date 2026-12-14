@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
-from homeassistant.components import panel_custom, websocket_api
+from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType, InvalidData, UnknownFlow
@@ -106,6 +106,7 @@ async def async_register_symbol_panel(hass: HomeAssistant) -> None:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(static_path, str(assets), cache_headers=False)]
     )
+    frontend.add_extra_js_url(hass, f"{static_path}/ads-room-climate-card.js")
     await panel_custom.async_register_panel(
         hass,
         webcomponent_name=component,

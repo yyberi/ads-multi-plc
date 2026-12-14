@@ -480,6 +480,81 @@ For a floor-only heating zone, keep `floor` and `target`, omit `wall` and
 in YAML so it remains a string. Keep the profile ID stable across renames.
 Backups store room templates under `climate_templates`.
 
+### ADS Room Climate dashboard card
+
+After updating the integration, restart Home Assistant and refresh your browser.
+In an editable dashboard, choose **Edit dashboard → Add card → ADS Room Climate**.
+Select the room thermostat and save. The integration registers the card automatically.
+It uses Home Assistant's thermostat dial and leaves the standard entity dialog unchanged.
+
+When the card is too narrow for the dial's temperature buttons, a separate
+minus and plus row appears below the dial. The layout follows the card width,
+including when you resize a dashboard column. Both layouts use Home Assistant's
+temperature controls and the same setpoint limits and step. Use automatic row
+height so the button row and any extra sensors have room. The number of
+columns alone does not determine the card width.
+
+![ADS Room Climate in Finnish with a 35% output and a floor sensor](docs/ads-room-climate-card.png)
+![Narrow card with temperature buttons below the dial](docs/ads-room-climate-card-narrow.png)
+
+The **Controller output** mapping in ADS Manager supplies the `control_output`
+attribute in percent. The card displays it once. A missing sample displays a dash,
+and rooms without this mapping omit the row. The original sensor remains available
+for history and automations. Leave it out of **Additional sensors** to avoid a duplicate.
+
+To customize a room later, edit its card. The visual editor and YAML support the
+same settings. Only `type` and `entity` are required. Replace the example entity
+IDs with your own.
+
+```yaml
+type: custom:ads-room-climate-card
+entity: climate.living_room
+name: Living room
+show_current_as_primary: false
+show_modes: true
+show_presets: true
+show_output: true
+output_name: Controller output
+show_output_bar: true
+sensors:
+  - sensor.living_room_floor_temperature
+  - sensor.living_room_humidity
+```
+
+The switches above show their defaults. With **Show operating modes** enabled,
+a room with a single mode shows a read-only **Operating mode** row. Rooms with
+multiple modes show selection buttons. Presets appear when configured.
+Hide the bar to keep just the percentage.
+The bar shows the magnitude up to 100%, while the number retains the sign.
+Select any additional sensor row to open its details. Changing the thermostat
+keeps the explicit sensor list, so check these selections when copying a card
+to another room.
+
+#### Example in a four-section grid
+
+The left card spans 9 of 48 columns. Both cards on the right span 6 columns.
+At this width the mode and output values move below their labels.
+
+![Thermostats at 9/48 and 6/48 width](docs/ads-room-climate-grid.png)
+
+#### Optional popup on a dashboard
+
+With [Browser Mod](https://github.com/thomasloven/hass-browser_mod/blob/master/documentation/dashboard-cards.md#popup-card---replace-more-info-dialog-of-an-entity)
+installed, add this popup card to a dashboard view. Use your thermostat's entity
+ID in both places. Opening its more-info dialog from that view will show the ADS
+card. Set `popup_card_all_views` to `true` for all views of this dashboard.
+This leaves the system dialog unchanged outside that scope.
+
+```yaml
+type: custom:popup-card
+target:
+  entity_id: climate.living_room
+popup_card_all_views: false
+card:
+  type: custom:ads-room-climate-card
+  entity: climate.living_room
+```
+
 ## Light Profiles
 
 In **Entities → Add entity → Light**, enter a name and a `BOOL` on/off command.

@@ -12,6 +12,7 @@ Each PLC is added as its own config entry and appears as a separate device with 
   - `switch`
   - `number`
 - Room thermostats with wall and floor sensors, heating, cooling and presets
+- Editable ADS Room Climate dashboard card with controller output and optional sensors
 - Light profiles with optional brightness, color temperature, RGB, sensors and command buttons
 - Optional automatic ADS route setup during onboarding
 - Hybrid read model:

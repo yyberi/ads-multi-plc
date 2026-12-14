@@ -1,0 +1,71 @@
+:host { display: block; }
+ha-card { overflow: hidden; container-type: inline-size; }
+.control {
+  --ha-card-background: transparent;
+  --ha-card-border-width: 0;
+  --ha-card-box-shadow: none;
+  --ha-card-border-radius: 0;
+}
+.mode, .output, .sensors:not(:empty) {
+  border-top: 1px solid var(--divider-color);
+  margin: 0 18px;
+}
+.mode { padding: 14px 0; }
+.output {
+  --accent: var(--state-climate-heat-color, #ff812e);
+  padding: 14px 0 18px;
+}
+.output.cool { --accent: var(--state-climate-cool-color, #439ef7); }
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--secondary-text-color);
+  font-size: 14px;
+}
+.row span { overflow-wrap: anywhere; }
+ha-icon { --mdc-icon-size: 21px; color: var(--accent); }
+strong {
+  margin-inline-start: auto;
+  color: var(--primary-text-color);
+  font-size: 16px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.output strong { font-size: 19px; }
+.track {
+  margin-top: 11px;
+  height: 7px;
+  background: var(--secondary-background-color);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.fill { height: 100%; background: var(--accent); border-radius: inherit; }
+@media (prefers-reduced-motion: no-preference) {
+  .fill { transition: width 250ms ease; }
+}
+button {
+  background: none;
+  border: none;
+  font: inherit;
+  text-align: start;
+  padding: 8px 0;
+  width: 100%;
+  min-height: 46px;
+  cursor: pointer;
+}
+button:hover span { text-decoration: underline; }
+
+@container (width < 266px) {
+  .mode, .output, .sensors:not(:empty) { margin: 0 12px; }
+  .mode { padding-block: 11px; }
+  .row { font-size: 13px; gap: 5px; }
+  .mode .row, .output .row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 7px;
+  }
+  .row strong { margin-inline-start: 0; grid-column: 2; }
+  .sensors button { flex-direction: column; align-items: flex-start; }
+}

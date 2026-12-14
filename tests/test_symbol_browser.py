@@ -243,6 +243,9 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         await er.async_load(self.hass)
         self.hass.http = SimpleNamespace(async_register_static_paths=AsyncMock())
         self.hass.config.components.add("frontend")
+        self.add_module = self.enterContext(
+            patch("homeassistant.components.frontend.add_extra_js_url")
+        )
         self.entry = SimpleNamespace(
             entry_id="test_plc",
             domain=DOMAIN,
@@ -314,6 +317,13 @@ class SymbolBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(classes["switch"]["outlet"], [""])
         paths = self.hass.http.async_register_static_paths.await_args.args[0]
         self.assertTrue((Path(paths[0].path) / "plc-symbol-browser.js").is_file())
+        for extension in ("js", "css"):
+            self.assertTrue(
+                (Path(paths[0].path) / f"ads-room-climate-card.{extension}").is_file()
+            )
+        self.add_module.assert_called_once_with(
+            self.hass, paths[0].url_path + "/ads-room-climate-card.js"
+        )
         custom_panel = panel.config["_panel_custom"]
         self.assertTrue(paths[0].url_path.endswith("/" + custom_panel["name"]))
         self.assertEqual(

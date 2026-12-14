@@ -101,6 +101,13 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
         """Return relative humidity when configured."""
         return self._read("humidity")
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the optional PLC output in percent, also when the sample is lost."""
+        if "output" not in self._room:
+            return {}
+        return {"control_output": self._read("output")}
+
     def _choice(self, role: str) -> str | None:
         value = self._read(role)
         options = self._room[role]["values"]

@@ -50,6 +50,7 @@ class ClimateTests(AdsDeviceTestCase):
         )
         get = self.hass.states.get
         self.assertEqual(get("climate.office").attributes["current_temperature"], 20.2)
+        self.assertNotIn("control_output", get("climate.office").attributes)
         self.assertEqual(get("climate.bath").state, "cool")
         self.assertEqual(get("climate.bath").attributes["current_temperature"], 26.1)
         self.assertEqual(get("climate.hall").attributes["current_temperature"], 26.1)
@@ -139,6 +140,7 @@ class ClimateTests(AdsDeviceTestCase):
         self.assertEqual(state().state, "heat")
         self.assertEqual(state().attributes["current_temperature"], 21.1)
         self.assertEqual(state().attributes["current_humidity"], 42)
+        self.assertEqual(state().attributes["control_output"], 65)
         self.assertEqual(state().attributes["hvac_action"], "heating")
         self.assertEqual(state().attributes["preset_mode"], "Home")
         self.assertEqual(
@@ -175,6 +177,9 @@ class ClimateTests(AdsDeviceTestCase):
         self.assertEqual(state().state, "cool")
         self.assertEqual(state().attributes["hvac_action"], "cooling")
         self.assertEqual(state().attributes["preset_mode"], "Away")
+        for value, expected in ((0, 0), (float("nan"), None), (43.5, 43.5)):
+            coordinator.async_set_updated_data({**coordinator.data, "output": value})
+            self.assertEqual(state().attributes["control_output"], expected)
         coordinator.async_set_updated_data(
             {**coordinator.data, "state": 99, "program": 99}
         )

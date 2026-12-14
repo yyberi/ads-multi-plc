@@ -425,15 +425,21 @@ other sensor continues to update independently.
 
 Map a writable **Setpoint** in °C. Enter the PLC's limits and increment. The
 defaults are 5–35 °C with a 0.5 °C step for floating point commands and 1 °C for
-integers. Use whole-degree limits and steps for integer commands. The PLC owns
-the control loop, sensor selection for regulation, and floor limits. Changing
-the displayed temperature source only changes what Home Assistant shows.
+integers. Use whole-degree limits and steps for integer commands. Valid setpoints
+start at the minimum and increase by whole steps up to the maximum. A request
+between steps is rejected before either the setpoint or mode is written.
+
+The PLC owns the control loop, sensor selection for regulation, and floor limits.
+Changing the displayed temperature source only changes what Home Assistant shows.
 
 - For a fixed operating mode, choose Heat (default), Cool, Heat and cool, or Auto.
 - For **PLC mode selection**, enter the integer code of each supported mode.
   Leave unsupported modes blank. The same mapping applies to command and feedback.
 - Optionally map heating and cooling activity bits, relative humidity (%),
   controller output (%) and named presets such as Home and Away.
+  Home Assistant reports idle only when feedback confirms that all actions
+  available in the current mode are inactive. Auto and Heat and cool require
+  both activity bits to confirm idle.
 - For the setpoint, mode and preset, leave feedback empty to read the command
   symbol. With separate feedback the thermostat waits for the PLC's actual value.
   An unmapped code appears as unknown. Saving a configuration sends no commands.

@@ -78,6 +78,80 @@ class ClimateTests(AdsDeviceTestCase):
         )
         self.assertEqual(get("climate.office").attributes["temperature"], 22.5)
 
+    async def test_idle_requires_feedback_for_the_current_mode(self):
+        self.samples.update(wall=21, target=22, mode=1, heating=False, cooling=False)
+        mode = {
+            "name": "mode",
+            "values": {"off": 0, "heat": 1, "cool": 2, "auto": 3, "heat_cool": 4},
+        }
+        entry = await self.setup_light(
+            other_profiles=[
+                room(
+                    name,
+                    wall={"name": "wall"},
+                    mode=mode,
+                    **{key: {"name": key} for key in signals},
+                )
+                for name, signals in (
+                    ("Office", ("heating",)),
+                    ("Bath", ("cooling",)),
+                    ("Hall", ("heating", "cooling")),
+                )
+            ]
+        )
+        coordinator = self.hass.data[DOMAIN][entry.entry_id]["coordinator"]
+
+        def actions(**samples):
+            coordinator.async_set_updated_data({**coordinator.data, **samples})
+            return tuple(
+                self.hass.states.get(f"climate.{name}").attributes.get("hvac_action")
+                for name in ("office", "bath", "hall")
+            )
+
+        for code, expected in (
+            (1, ("idle", None, "idle")),
+            (2, (None, "idle", "idle")),
+            (3, (None, None, "idle")),
+            (4, (None, None, "idle")),
+            (0, ("off", "off", "off")),
+            (99, (None, None, None)),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(actions(mode=code), expected)
+        self.assertEqual(actions(mode=3, cooling=None), (None, None, None))
+        self.assertEqual(actions(heating=True), ("heating", None, "heating"))
+        self.assertEqual(actions(cooling=True), ("heating", "cooling", None))
+        self.assertEqual(actions(heating=False), (None, "cooling", "cooling"))
+
+    async def test_setpoint_steps_start_at_minimum_and_tolerate_roundoff(self):
+        self.samples.update(wall=21, target=20.1)
+        await self.setup_light(
+            other_profiles=[
+                room(
+                    wall={"name": "wall"},
+                    target={"name": "target", "min": 15.1, "max": 27, "step": 0.2},
+                )
+            ]
+        )
+
+        async def set_temperature(value):
+            await self.hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {"entity_id": "climate.office", "temperature": value},
+                blocking=True,
+            )
+
+        for value in (20.0, 20.31, 27):
+            with self.subTest(value=value), self.assertRaises(ServiceValidationError):
+                await set_temperature(value)
+        self.plc.write_by_name.assert_not_called()
+        for value in (15.1, 20.3, 20.1 + 3 * 0.2, 26.9):
+            await set_temperature(value)
+            self.plc.write_by_name.assert_called_with(
+                "target", value, pyads.PLCTYPE_REAL
+            )
+
     async def test_commands_use_separate_feedback_and_validate_before_writing(self):
         self.samples.update(
             wall=21.1,
@@ -146,7 +220,11 @@ class ClimateTests(AdsDeviceTestCase):
         self.assertEqual(
             self.hass.states.get("sensor.office_controller_output").state, "65"
         )
-        for fields in ({"temperature": 28}, {"temperature": 23, "hvac_mode": "auto"}):
+        for fields in (
+            {"temperature": 28},
+            {"temperature": 23, "hvac_mode": "auto"},
+            {"temperature": 20.3, "hvac_mode": "cool"},
+        ):
             with self.assertRaises(ServiceValidationError):
                 await service("set_temperature", **fields)
         self.plc.write_by_name.assert_not_called()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from asyncio import Lock
+from math import isclose, isfinite
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.climate import (
@@ -129,17 +130,25 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
     @property
     def hvac_action(self) -> HVACAction | None:
         """Only report an activity backed by PLC feedback."""
-        if self.hvac_mode == HVACMode.OFF:
+        mode = self.hvac_mode
+        if mode == HVACMode.OFF:
             return HVACAction.OFF
-        states = {
-            key: self._read(key) for key in ("heating", "cooling") if key in self._room
-        }
-        if not states or None in states.values() or sum(states.values()) > 1:
+        heating = self._read("heating")
+        cooling = self._read("cooling")
+        if heating and cooling:
             return None
-        if states.get("heating"):
+        if heating:
             return HVACAction.HEATING
-        if states.get("cooling"):
+        if cooling:
             return HVACAction.COOLING
+
+        # Idle requires negative feedback for every action the mode can run.
+        if (
+            mode is None
+            or (mode != HVACMode.COOL and heating is None)
+            or (mode != HVACMode.HEAT and cooling is None)
+        ):
+            return None
         return HVACAction.IDLE
 
     def _code(self, key: str, choice: str) -> int:
@@ -161,6 +170,16 @@ class AdsRoomClimate(CoordinatorEntity, ClimateEntity):
             msg = "Temperature outside the configured setpoint range."
             raise ServiceValidationError(msg)
         value = validate_ads_write(target["type"], value)
+        steps = (value - target["min"]) / target["step"]
+        # Express tolerance in steps so it cannot grow with the number of steps.
+        if not isfinite(steps) or not isclose(
+            steps, round(steps), rel_tol=0, abs_tol=1e-6
+        ):
+            msg = (
+                f"Temperature must follow increments of {target['step']} °C "
+                f"starting at {target['min']} °C."
+            )
+            raise ServiceValidationError(msg)
         mode = kwargs.get("hvac_mode")
         if mode is not None and mode not in self._attr_hvac_modes:
             msg = f"Unsupported mode: {mode}"
